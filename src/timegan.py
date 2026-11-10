@@ -1,18 +1,37 @@
 """
-Time-Series Generative Adversarial Network (TimeGAN) Architecture.
+Time-Series Generative Adversarial Network (TimeGAN) with optional label conditioning.
 Reference: Yoon, J., Jarrett, D., & van der Schaar, M. (NeurIPS 2019)
 "Time-series Generative Adversarial Networks"
 
-Updated PyTorch implementation supporting both standard unconditional training
-and auxiliary condition-guided (c-TimeGAN) training for imbalanced fraud data.
+Supports standard unconditional training and condition-guided (c-TimeGAN) training for
+imbalanced fraud data: a binary label is tiled over time and fed to the embedder, the
+generator and the discriminator, so synthetic windows can be requested per class.
+
+Training follows the reference algorithm:
+  Phase 1  embedder + recovery (reconstruction)
+  Phase 2  supervisor (next-step latent prediction on REAL latents)
+  Phase 3  joint training; each batch runs 2 x [generator step, embedder step] and
+           one discriminator step. The generator loss updates generator + supervisor
+           only; the embedder step uses its own forward pass, so no gradient from the
+           generator loss reaches the autoencoder and no backward pass runs through
+           weights that an optimiser step already modified.
+
+Chance level of the discriminator loss is 2*ln(2)=1.386 for two terms and
+(2+gamma)*ln(2)=2.079 for the three-term loss used here (gamma=1). A discriminator
+loss that stays at chance for the whole of phase 3 means the discriminator is not
+learning anything useful; check the logged D(real)/D(fake) probabilities.
 """
 
+import random
+from typing import Dict, List, Optional, Tuple, Union
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
-import numpy as np
-from typing import Dict, List, Optional, Union
+
+ArrayLike = Union[np.ndarray, torch.Tensor]
 
 
 def get_device() -> torch.device:
@@ -20,6 +39,15 @@ def get_device() -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
+
+
+def set_seed(seed: int) -> None:
+    """Seed python, numpy and torch (CPU and CUDA) for reproducible runs."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 # ============================================================================
@@ -37,7 +65,7 @@ class EmbeddingNetwork(nn.Module):
             input_size=feature_dim + cond_dim,
             hidden_size=hidden_dim,
             num_layers=num_layers,
-            batch_first=True
+            batch_first=True,
         )
         self.fc = nn.Linear(hidden_dim, hidden_dim)
         self.activation = nn.Sigmoid()
@@ -58,10 +86,10 @@ class RecoveryNetwork(nn.Module):
             input_size=hidden_dim,
             hidden_size=hidden_dim,
             num_layers=num_layers,
-            batch_first=True
+            batch_first=True,
         )
         self.fc = nn.Linear(hidden_dim, feature_dim)
-        self.activation = nn.Sigmoid()
+        self.activation = nn.Sigmoid()  # data is scaled to [0, 1]
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         x_seq, _ = self.rnn(h)
@@ -70,7 +98,7 @@ class RecoveryNetwork(nn.Module):
 
 class GeneratorNetwork(nn.Module):
     """
-    Generates synthetic latent sequences from stochastic noise vectors and conditioning vectors.
+    Generates synthetic latent sequences from noise (and an optional condition).
     g : (Z, C) -> E_hat
     """
     def __init__(self, noise_dim: int, hidden_dim: int, num_layers: int = 3, cond_dim: int = 0):
@@ -79,7 +107,7 @@ class GeneratorNetwork(nn.Module):
             input_size=noise_dim + cond_dim,
             hidden_size=hidden_dim,
             num_layers=num_layers,
-            batch_first=True
+            batch_first=True,
         )
         self.fc = nn.Linear(hidden_dim, hidden_dim)
         self.activation = nn.Sigmoid()
@@ -100,7 +128,7 @@ class SupervisorNetwork(nn.Module):
             input_size=hidden_dim,
             hidden_size=hidden_dim,
             num_layers=num_layers,
-            batch_first=True
+            batch_first=True,
         )
         self.fc = nn.Linear(hidden_dim, hidden_dim)
         self.activation = nn.Sigmoid()
@@ -112,16 +140,17 @@ class SupervisorNetwork(nn.Module):
 
 class DiscriminatorNetwork(nn.Module):
     """
-    Evaluates authenticity across both real, synthetic (H_hat), and latent (E_hat) states.
-    d : H -> Y
+    Scores latent sequences as real or synthetic (logits per time step).
+    d : (H, C) -> Y.  When cond_dim > 0 the condition is concatenated to the latent
+    sequence, so the discriminator can penalise samples that ignore their label.
     """
-    def __init__(self, hidden_dim: int, num_layers: int = 3):
+    def __init__(self, hidden_dim: int, num_layers: int = 3, cond_dim: int = 0):
         super().__init__()
         self.rnn = nn.GRU(
-            input_size=hidden_dim,
+            input_size=hidden_dim + cond_dim,
             hidden_size=hidden_dim,
             num_layers=num_layers,
-            batch_first=True
+            batch_first=True,
         )
         self.fc_intermediate = nn.Linear(hidden_dim, hidden_dim)
         self.leaky_relu = nn.LeakyReLU(0.2)
@@ -130,8 +159,7 @@ class DiscriminatorNetwork(nn.Module):
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         y_seq, _ = self.rnn(h)
         out = self.leaky_relu(self.fc_intermediate(y_seq))
-        logits = self.fc_out(out)
-        return logits
+        return self.fc_out(out)
 
 
 # ============================================================================
@@ -140,8 +168,19 @@ class DiscriminatorNetwork(nn.Module):
 
 class TimeGAN:
     """
-    TimeGAN framework supporting dual-latent discrimination, two-moment matching loss,
-    discriminator update thresholding, and optional conditional label steering.
+    TimeGAN with dual-latent discrimination, two-moment matching and optional conditioning.
+
+    Args:
+        feature_dim: number of features per time step (data scaled to [0, 1]).
+        seq_len:     window length.
+        hidden_dim:  latent / GRU width (the paper uses roughly 4x feature_dim).
+        cond_dim:    0 for unconditional; 1 for a binary label (e.g. fraud / normal).
+        gamma:       weight of the E_hat adversarial term.
+        w_s, w_v:    weights of sqrt(supervised loss) and of the moment loss in the
+                     generator objective (100 in the reference implementation).
+        grad_clip:   max gradient norm for every optimiser step (None disables).
+        d_threshold: the discriminator is only updated when its loss is above this value.
+        seed:        if given, seeds python / numpy / torch.
     """
     def __init__(
         self,
@@ -152,275 +191,372 @@ class TimeGAN:
         cond_dim: int = 0,
         lr: float = 1e-3,
         gamma: float = 1.0,
-        device: Optional[torch.device] = None
+        w_s: float = 100.0,
+        w_v: float = 100.0,
+        grad_clip: Optional[float] = 1.0,
+        d_threshold: float = 0.15,
+        seed: Optional[int] = None,
+        device: Optional[torch.device] = None,
     ):
+        if seed is not None:
+            set_seed(seed)
         self.feature_dim = feature_dim
         self.seq_len = seq_len
         self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
         self.noise_dim = feature_dim
         self.cond_dim = cond_dim
+        self.lr = lr
         self.gamma = gamma
+        self.w_s = w_s
+        self.w_v = w_v
+        self.grad_clip = grad_clip
+        self.d_threshold = d_threshold
         self.device = device or get_device()
 
-        # Instantiate 5 sub-networks
         self.embedder = EmbeddingNetwork(feature_dim, hidden_dim, num_layers, cond_dim).to(self.device)
         self.recovery = RecoveryNetwork(hidden_dim, feature_dim, num_layers).to(self.device)
         self.generator = GeneratorNetwork(self.noise_dim, hidden_dim, num_layers, cond_dim).to(self.device)
         self.supervisor = SupervisorNetwork(hidden_dim, num_layers=max(2, num_layers - 1)).to(self.device)
-        self.discriminator = DiscriminatorNetwork(hidden_dim, num_layers).to(self.device)
+        self.discriminator = DiscriminatorNetwork(hidden_dim, num_layers, cond_dim).to(self.device)
 
-        # Loss criteria
         self.mse_loss = nn.MSELoss()
         self.bce_logits_loss = nn.BCEWithLogitsLoss()
 
-        # Optimizers matching the original paper variable groupings
-        self.e_opt = optim.Adam(list(self.embedder.parameters()) + list(self.recovery.parameters()), lr=lr)
-        self.s_opt = optim.Adam(list(self.generator.parameters()) + list(self.supervisor.parameters()), lr=lr)
-        self.g_opt = optim.Adam(list(self.generator.parameters()) + list(self.supervisor.parameters()), lr=lr)
-        self.d_opt = optim.Adam(self.discriminator.parameters(), lr=lr)
+        self._e_params = list(self.embedder.parameters()) + list(self.recovery.parameters())
+        self._g_params = list(self.generator.parameters()) + list(self.supervisor.parameters())
+        self._d_params = list(self.discriminator.parameters())
+        self.e_opt = optim.Adam(self._e_params, lr=lr)
+        self.s_opt = optim.Adam(self.supervisor.parameters(), lr=lr)
+        self.g_opt = optim.Adam(self._g_params, lr=lr)
+        self.d_opt = optim.Adam(self._d_params, lr=lr)
+
+    # ------------------------------------------------------------------ helpers
+    def _clip(self, params: List[torch.nn.Parameter]) -> float:
+        """Clip gradients (if enabled) and return the pre-clip total norm."""
+        if self.grad_clip is None:
+            norms = [p.grad.norm() for p in params if p.grad is not None]
+            return float(torch.norm(torch.stack(norms))) if norms else 0.0
+        return float(nn.utils.clip_grad_norm_(params, self.grad_clip))
 
     def _sample_noise(self, batch_size: int) -> torch.Tensor:
-        """Uniform random sampling in [0, 1] aligned with Yoon et al. (2019)."""
+        """Uniform noise in [0, 1] (as in Yoon et al., 2019)."""
         return torch.rand((batch_size, self.seq_len, self.noise_dim), device=self.device)
 
-    def _format_condition(self, y: Optional[Union[np.ndarray, torch.Tensor]], batch_size: int) -> Optional[torch.Tensor]:
-        if self.cond_dim == 0 or y is None:
+    def _format_condition(self, y: Optional[ArrayLike]) -> Optional[torch.Tensor]:
+        """Tile labels to (batch, seq_len, cond_dim). Returns None for unconditional models."""
+        if self.cond_dim == 0:
             return None
-        if isinstance(y, np.ndarray):
-            y_tensor = torch.tensor(y, dtype=torch.float32, device=self.device)
+        if y is None:
+            raise ValueError("this model is conditional (cond_dim > 0): labels are required")
+        t = torch.as_tensor(y, dtype=torch.float32, device=self.device)
+        if t.dim() == 1:
+            if self.cond_dim != 1:
+                raise ValueError("1-D labels need cond_dim == 1; pass (batch, cond_dim) labels instead")
+            t = t.view(-1, 1, 1).repeat(1, self.seq_len, 1)
+        elif t.dim() == 2:
+            if t.size(1) != self.cond_dim:
+                raise ValueError(f"labels have {t.size(1)} columns but cond_dim={self.cond_dim}")
+            t = t.unsqueeze(1).repeat(1, self.seq_len, 1)
+        elif t.dim() == 3:
+            if t.shape[1:] != (self.seq_len, self.cond_dim):
+                raise ValueError("3-D labels must have shape (batch, seq_len, cond_dim)")
         else:
-            y_tensor = y.to(self.device, dtype=torch.float32)
+            raise ValueError("labels must be 1-D, 2-D or 3-D")
+        return t
 
-        # Tile 1D binary label vector to shape: (Batch, Seq_Len, Cond_Dim)
-        if y_tensor.dim() == 1:
-            y_tensor = y_tensor.view(-1, 1, 1).repeat(1, self.seq_len, 1)
-        elif y_tensor.dim() == 2:
-            y_tensor = y_tensor.unsqueeze(1).repeat(1, self.seq_len, 1)
-        return y_tensor
+    @staticmethod
+    def _with_cond(x: torch.Tensor, cond: Optional[torch.Tensor]) -> torch.Tensor:
+        return x if cond is None else torch.cat([x, cond], dim=-1)
 
+    def _unpack(self, batch) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        x = batch[0].to(self.device)
+        cond = self._format_condition(batch[1]) if self.cond_dim > 0 else None
+        return x, cond
+
+    # --------------------------------------------------------------------- fit
     def fit(
         self,
         data: np.ndarray,
         labels: Optional[np.ndarray] = None,
         batch_size: int = 128,
         pretrain_epochs: int = 30,
-        joint_epochs: int = 60
+        joint_epochs: int = 60,
+        verbose_every: int = 5,
     ) -> Dict[str, List[float]]:
-        tensor_data = torch.tensor(data, dtype=torch.float32)
-        
-        if self.cond_dim > 0 and labels is not None:
-            tensor_labels = torch.tensor(labels, dtype=torch.float32)
-            dataset = TensorDataset(tensor_data, tensor_labels)
+        """
+        Three-phase training. Returns a history dict with per-epoch values:
+        e_loss, s_loss (phases 1-2) and, for phase 3: g_loss (total), g_loss_u,
+        g_loss_s, g_loss_v (components, summing to g_loss), d_loss, d_real_prob,
+        d_fake_prob, d_update_frac, g_grad_norm (pre-clip, mean over steps).
+        """
+        data = np.asarray(data, dtype=np.float32)
+        if data.ndim != 3 or data.shape[1:] != (self.seq_len, self.feature_dim):
+            raise ValueError(
+                f"data must have shape (N, {self.seq_len}, {self.feature_dim}), got {data.shape}"
+            )
+        if self.cond_dim > 0:
+            if labels is None:
+                raise ValueError("labels are required when cond_dim > 0")
+            labels = np.asarray(labels, dtype=np.float32)
+            if len(labels) != len(data):
+                raise ValueError("labels and data must have the same length")
+            dataset = TensorDataset(torch.from_numpy(data), torch.from_numpy(labels))
         else:
-            dataset = TensorDataset(tensor_data)
-            
+            dataset = TensorDataset(torch.from_numpy(data))
+
+        batch_size = min(batch_size, len(data))
         dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=True)
+        n_batches = len(dataloader)
+        if n_batches == 0:
+            raise ValueError("no training batches: need at least one full batch of data")
 
         history: Dict[str, List[float]] = {
-            "e_loss": [],
-            "s_loss": [],
-            "g_loss": [],
-            "d_loss": []
+            k: [] for k in (
+                "e_loss", "s_loss", "g_loss", "g_loss_u", "g_loss_s", "g_loss_v",
+                "d_loss", "d_real_prob", "d_fake_prob", "d_update_frac", "g_grad_norm",
+            )
         }
 
-        # --------------------------------------------------------------------
-        # Phase 1: Embedding & Recovery Autoencoder Pretraining
-        # --------------------------------------------------------------------
+        # ---------------- Phase 1: embedder + recovery ----------------
         print(f"\n[Phase 1/3] Autoencoder Pretraining ({pretrain_epochs} Epochs)...")
         for epoch in range(1, pretrain_epochs + 1):
-            total_e_loss = 0.0
+            total = 0.0
             for batch in dataloader:
-                batch_x = batch[0].to(self.device)
-                curr_bs = batch_x.size(0)
-
-                if self.cond_dim > 0 and len(batch) > 1:
-                    cond = self._format_condition(batch[1], curr_bs)
-                    x_input = torch.cat([batch_x, cond], dim=-1)
-                else:
-                    x_input = batch_x
-
+                x, cond = self._unpack(batch)
                 self.e_opt.zero_grad()
-                h = self.embedder(x_input)
+                h = self.embedder(self._with_cond(x, cond))
                 x_tilde = self.recovery(h)
-
-                loss_e0 = 10.0 * torch.sqrt(self.mse_loss(x_tilde, batch_x) + 1e-8)
+                loss_e0 = 10.0 * torch.sqrt(self.mse_loss(x_tilde, x) + 1e-8)
                 loss_e0.backward()
-                nn.utils.clip_grad_norm_(list(self.embedder.parameters()) + list(self.recovery.parameters()), 1.0)
+                self._clip(self._e_params)
                 self.e_opt.step()
+                total += loss_e0.item()
+            history["e_loss"].append(total / n_batches)
+            if epoch % verbose_every == 0 or epoch == pretrain_epochs:
+                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_E: {history['e_loss'][-1]:.5f}")
 
-                total_e_loss += loss_e0.item()
-
-            avg_e_loss = total_e_loss / len(dataloader)
-            history["e_loss"].append(avg_e_loss)
-            if epoch % 5 == 0 or epoch == pretrain_epochs:
-                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_E: {avg_e_loss:.5f}")
-
-        # --------------------------------------------------------------------
-        # Phase 2: Supervisor Latent Transition Pretraining
-        # --------------------------------------------------------------------
+        # ---------------- Phase 2: supervisor on real latents ----------------
         print(f"\n[Phase 2/3] Supervisor Latent Pretraining ({pretrain_epochs} Epochs)...")
         for epoch in range(1, pretrain_epochs + 1):
-            total_s_loss = 0.0
+            total = 0.0
             for batch in dataloader:
-                batch_x = batch[0].to(self.device)
-                curr_bs = batch_x.size(0)
-
-                if self.cond_dim > 0 and len(batch) > 1:
-                    cond = self._format_condition(batch[1], curr_bs)
-                    x_input = torch.cat([batch_x, cond], dim=-1)
-                else:
-                    x_input = batch_x
-
+                x, cond = self._unpack(batch)
                 self.s_opt.zero_grad()
                 with torch.no_grad():
-                    h = self.embedder(x_input)
-
-                h_hat_supervise = self.supervisor(h)
-
-                # Reference TimeGAN alignment: predict next step H[:, 1:] from H_hat[:, :-1]
-                loss_s = self.mse_loss(h_hat_supervise[:, :-1, :], h[:, 1:, :])
+                    h = self.embedder(self._with_cond(x, cond))
+                h_sup = self.supervisor(h)
+                loss_s = self.mse_loss(h_sup[:, :-1, :], h[:, 1:, :])
                 loss_s.backward()
-                nn.utils.clip_grad_norm_(list(self.generator.parameters()) + list(self.supervisor.parameters()), 1.0)
+                self._clip(list(self.supervisor.parameters()))
                 self.s_opt.step()
+                total += loss_s.item()
+            history["s_loss"].append(total / n_batches)
+            if epoch % verbose_every == 0 or epoch == pretrain_epochs:
+                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_S: {history['s_loss'][-1]:.5f}")
 
-                total_s_loss += loss_s.item()
-
-            avg_s_loss = total_s_loss / len(dataloader)
-            history["s_loss"].append(avg_s_loss)
-            if epoch % 5 == 0 or epoch == pretrain_epochs:
-                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_S: {avg_s_loss:.5f}")
-
-        # --------------------------------------------------------------------
-        # Phase 3: Joint Adversarial Training
-        # --------------------------------------------------------------------
+        # ---------------- Phase 3: joint training ----------------
         print(f"\n[Phase 3/3] Joint Adversarial Training ({joint_epochs} Epochs)...")
         for epoch in range(1, joint_epochs + 1):
-            total_g_loss = 0.0
-            total_d_loss = 0.0
+            acc = {k: 0.0 for k in ("g", "u", "s", "v", "gnorm", "d", "dr", "df", "dupd")}
+            n_g_steps = 0
 
             for batch in dataloader:
-                batch_x = batch[0].to(self.device)
-                curr_bs = batch_x.size(0)
+                x, cond = self._unpack(batch)
+                bs = x.size(0)
+                x_in = self._with_cond(x, cond)
 
-                cond = self._format_condition(batch[1], curr_bs) if self.cond_dim > 0 and len(batch) > 1 else None
-
-                # ----------------- Train Generator & Supervisor (2x iterations) -----------------
                 for _ in range(2):
+                    # --- generator + supervisor step (embedder/recovery are NOT updated) ---
                     self.g_opt.zero_grad()
-                    self.e_opt.zero_grad()
-
-                    z = self._sample_noise(curr_bs)
-                    z_input = torch.cat([z, cond], dim=-1) if cond is not None else z
-                    x_input = torch.cat([batch_x, cond], dim=-1) if cond is not None else batch_x
-
-                    # Latent transformations
-                    h = self.embedder(x_input)
-                    e_hat = self.generator(z_input)
+                    with torch.no_grad():
+                        h = self.embedder(x_in)
+                    z = self._with_cond(self._sample_noise(bs), cond)
+                    e_hat = self.generator(z)
                     h_hat = self.supervisor(e_hat)
-                    h_hat_supervise = self.supervisor(h)
-
-                    # Signal reconstructions
+                    h_sup = self.supervisor(h)
                     x_hat = self.recovery(h_hat)
-                    x_tilde = self.recovery(h)
 
-                    # Discriminator evaluations
-                    y_fake = self.discriminator(h_hat)
-                    y_fake_e = self.discriminator(e_hat)
-
-                    # 1. Adversarial Unsupervised Loss
-                    loss_u = self.bce_logits_loss(y_fake, torch.ones_like(y_fake))
-                    loss_u_e = self.bce_logits_loss(y_fake_e, torch.ones_like(y_fake_e))
-
-                    # 2. Supervised Transition Loss
-                    loss_s = self.mse_loss(h_hat_supervise[:, :-1, :], h[:, 1:, :])
-
-                    # 3. Two-Moments Feature Variance & Mean Penalty
-                    mean_x_hat = torch.mean(x_hat, dim=0)
-                    mean_x = torch.mean(batch_x, dim=0)
-                    std_x_hat = torch.std(x_hat, dim=0)
-                    std_x = torch.std(batch_x, dim=0)
-
+                    y_fake = self.discriminator(self._with_cond(h_hat, cond))
+                    y_fake_e = self.discriminator(self._with_cond(e_hat, cond))
+                    loss_u = self.bce_logits_loss(y_fake, torch.ones_like(y_fake)) \
+                        + self.gamma * self.bce_logits_loss(y_fake_e, torch.ones_like(y_fake_e))
+                    loss_s = self.mse_loss(h_sup[:, :-1, :], h[:, 1:, :])
                     loss_v = (
-                        torch.mean(torch.abs(std_x_hat - std_x)) +
-                        torch.mean(torch.abs(mean_x_hat - mean_x))
+                        torch.mean(torch.abs(torch.std(x_hat, dim=0) - torch.std(x, dim=0)))
+                        + torch.mean(torch.abs(torch.mean(x_hat, dim=0) - torch.mean(x, dim=0)))
                     )
-
-                    # Generator loss total
-                    loss_g = loss_u + self.gamma * loss_u_e + 100.0 * torch.sqrt(loss_s + 1e-8) + 100.0 * loss_v
-                    loss_g.backward(retain_graph=True)
-                    nn.utils.clip_grad_norm_(list(self.generator.parameters()) + list(self.supervisor.parameters()), 1.0)
+                    g_s = self.w_s * torch.sqrt(loss_s + 1e-8)
+                    g_v = self.w_v * loss_v
+                    loss_g = loss_u + g_s + g_v
+                    loss_g.backward()
+                    gnorm = self._clip(self._g_params)
                     self.g_opt.step()
 
-                    # Embedder & Recovery joint step
-                    loss_e0 = 10.0 * torch.sqrt(self.mse_loss(x_tilde, batch_x) + 1e-8)
-                    loss_e = loss_e0 + 0.1 * loss_s
+                    # --- embedder + recovery step (fresh forward pass) ---
+                    self.e_opt.zero_grad()
+                    h = self.embedder(x_in)
+                    x_tilde = self.recovery(h)
+                    h_sup = self.supervisor(h)
+                    loss_e0 = 10.0 * torch.sqrt(self.mse_loss(x_tilde, x) + 1e-8)
+                    loss_s_real = self.mse_loss(h_sup[:, :-1, :], h[:, 1:, :])
+                    loss_e = loss_e0 + 0.1 * loss_s_real
                     loss_e.backward()
-                    nn.utils.clip_grad_norm_(list(self.embedder.parameters()) + list(self.recovery.parameters()), 1.0)
+                    self._clip(self._e_params)
                     self.e_opt.step()
 
-                # ----------------- Train Discriminator (With Update Threshold Gate) -----------------
+                    acc["g"] += loss_g.item()
+                    acc["u"] += loss_u.item()
+                    acc["s"] += g_s.item()
+                    acc["v"] += g_v.item()
+                    acc["gnorm"] += gnorm
+                    n_g_steps += 1
+
+                # --- discriminator step (gated) ---
                 self.d_opt.zero_grad()
                 with torch.no_grad():
-                    z = self._sample_noise(curr_bs)
-                    z_input = torch.cat([z, cond], dim=-1) if cond is not None else z
-                    x_input = torch.cat([batch_x, cond], dim=-1) if cond is not None else batch_x
-
-                    h_real = self.embedder(x_input)
-                    e_hat_disc = self.generator(z_input)
-                    h_fake = self.supervisor(e_hat_disc)
-
-                y_real = self.discriminator(h_real)
-                y_fake = self.discriminator(h_fake)
-                y_fake_e = self.discriminator(e_hat_disc)
-
-                loss_d_real = self.bce_logits_loss(y_real, torch.ones_like(y_real))
-                loss_d_fake = self.bce_logits_loss(y_fake, torch.zeros_like(y_fake))
-                loss_d_fake_e = self.bce_logits_loss(y_fake_e, torch.zeros_like(y_fake_e))
-                loss_d = loss_d_real + loss_d_fake + self.gamma * loss_d_fake_e
-
-                # Only train Discriminator if it has not overpowered the Generator
-                if loss_d.item() > 0.15:
+                    h_real = self.embedder(x_in)
+                    z = self._with_cond(self._sample_noise(bs), cond)
+                    e_hat = self.generator(z)
+                    h_fake = self.supervisor(e_hat)
+                y_real = self.discriminator(self._with_cond(h_real, cond))
+                y_fake = self.discriminator(self._with_cond(h_fake, cond))
+                y_fake_e = self.discriminator(self._with_cond(e_hat, cond))
+                loss_d = (
+                    self.bce_logits_loss(y_real, torch.ones_like(y_real))
+                    + self.bce_logits_loss(y_fake, torch.zeros_like(y_fake))
+                    + self.gamma * self.bce_logits_loss(y_fake_e, torch.zeros_like(y_fake_e))
+                )
+                updated = loss_d.item() > self.d_threshold
+                if updated:
                     loss_d.backward()
-                    nn.utils.clip_grad_norm_(self.discriminator.parameters(), 1.0)
+                    self._clip(self._d_params)
                     self.d_opt.step()
+                acc["d"] += loss_d.item()
+                acc["dr"] += torch.sigmoid(y_real).mean().item()
+                acc["df"] += torch.sigmoid(y_fake).mean().item()
+                acc["dupd"] += float(updated)
 
-                total_g_loss += loss_g.item()
-                total_d_loss += loss_d.item()
+            history["g_loss"].append(acc["g"] / n_g_steps)
+            history["g_loss_u"].append(acc["u"] / n_g_steps)
+            history["g_loss_s"].append(acc["s"] / n_g_steps)
+            history["g_loss_v"].append(acc["v"] / n_g_steps)
+            history["g_grad_norm"].append(acc["gnorm"] / n_g_steps)
+            history["d_loss"].append(acc["d"] / n_batches)
+            history["d_real_prob"].append(acc["dr"] / n_batches)
+            history["d_fake_prob"].append(acc["df"] / n_batches)
+            history["d_update_frac"].append(acc["dupd"] / n_batches)
 
-            avg_g_loss = total_g_loss / (len(dataloader) * 2)
-            avg_d_loss = total_d_loss / len(dataloader)
-            history["g_loss"].append(avg_g_loss)
-            history["d_loss"].append(avg_d_loss)
-
-            if epoch % 5 == 0 or epoch == joint_epochs:
-                print(f"  Epoch {epoch:03d}/{joint_epochs:03d} - Loss_G: {avg_g_loss:.5f} | Loss_D: {avg_d_loss:.5f}")
+            if epoch % verbose_every == 0 or epoch == joint_epochs:
+                print(
+                    f"  Epoch {epoch:03d}/{joint_epochs:03d} - "
+                    f"Loss_G: {history['g_loss'][-1]:.4f} "
+                    f"(adv {history['g_loss_u'][-1]:.3f} + sup {history['g_loss_s'][-1]:.3f} "
+                    f"+ mom {history['g_loss_v'][-1]:.3f}) | "
+                    f"Loss_D: {history['d_loss'][-1]:.4f} | "
+                    f"D(real)={history['d_real_prob'][-1]:.2f} D(fake)={history['d_fake_prob'][-1]:.2f} | "
+                    f"G grad norm {history['g_grad_norm'][-1]:.1f}"
+                )
 
         return history
 
-    def sample(self, num_samples: int, condition: Optional[np.ndarray] = None) -> np.ndarray:
+    # ------------------------------------------------------------------ sample
+    def sample(
+        self, num_samples: int, condition: Optional[Union[int, float, ArrayLike]] = None,
+        chunk_size: int = 8192,
+    ) -> np.ndarray:
         """
-        Generates synthetic sequences. If cond_dim > 0, condition labels must be supplied.
+        Generate synthetic windows, shape (num_samples, seq_len, feature_dim).
+        For conditional models pass ``condition``: a scalar label for all samples, or an
+        array with one label per sample.
         """
+        if self.cond_dim > 0:
+            if condition is None:
+                raise ValueError("condition labels must be provided when cond_dim > 0")
+            if np.isscalar(condition):
+                condition = np.full(num_samples, condition, dtype=np.float32)
+            condition = np.asarray(condition, dtype=np.float32)
+            if len(condition) != num_samples:
+                raise ValueError("condition must have one label per requested sample")
+
         self.generator.eval()
         self.supervisor.eval()
         self.recovery.eval()
-
+        out = []
         with torch.no_grad():
-            z = self._sample_noise(num_samples)
-            if self.cond_dim > 0:
-                if condition is None:
-                    raise ValueError("Condition labels must be provided when cond_dim > 0.")
-                cond_tensor = self._format_condition(condition, num_samples)
-                z = torch.cat([z, cond_tensor], dim=-1)
-
-            e_hat = self.generator(z)
-            h_hat = self.supervisor(e_hat)
-            x_hat = self.recovery(h_hat)
-
-        synthetic_data = x_hat.cpu().numpy()
-
+            for start in range(0, num_samples, chunk_size):
+                n = min(chunk_size, num_samples - start)
+                z = self._sample_noise(n)
+                if self.cond_dim > 0:
+                    z = self._with_cond(z, self._format_condition(condition[start:start + n]))
+                x_hat = self.recovery(self.supervisor(self.generator(z)))
+                out.append(x_hat.cpu().numpy())
         self.generator.train()
         self.supervisor.train()
         self.recovery.train()
+        return np.concatenate(out, axis=0) if out else np.zeros((0, self.seq_len, self.feature_dim), np.float32)
 
-        return synthetic_data
+    def generate_balanced(
+        self, n_normal: int, n_fraud: int, seed: Optional[int] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Sample a shuffled synthetic set with an explicit class mix; labels are the conditions."""
+        if self.cond_dim != 1:
+            raise ValueError("generate_balanced needs a conditional model with cond_dim == 1")
+        x = np.concatenate([self.sample(n_normal, condition=0.0), self.sample(n_fraud, condition=1.0)])
+        y = np.concatenate([np.zeros(n_normal, dtype=int), np.ones(n_fraud, dtype=int)])
+        order = np.random.default_rng(seed).permutation(len(y))
+        return x[order], y[order]
+
+    # ---------------------------------------------------------------- diagnose
+    @torch.no_grad()
+    def diagnostics(self, data: np.ndarray, labels: Optional[np.ndarray] = None, n: int = 512) -> Dict[str, float]:
+        """Latent spread and discriminator probabilities on a random subset of real data."""
+        idx = np.random.default_rng(0).choice(len(data), size=min(n, len(data)), replace=False)
+        x = torch.as_tensor(np.asarray(data, dtype=np.float32)[idx], device=self.device)
+        cond = None
+        if self.cond_dim > 0:
+            cond = self._format_condition(None if labels is None else np.asarray(labels)[idx])
+        h = self.embedder(self._with_cond(x, cond))
+        z = self._with_cond(self._sample_noise(len(idx)), cond)
+        h_hat = self.supervisor(self.generator(z))
+        d_real = torch.sigmoid(self.discriminator(self._with_cond(h, cond))).mean().item()
+        d_fake = torch.sigmoid(self.discriminator(self._with_cond(h_hat, cond))).mean().item()
+        return {
+            "latent_std_real": h.std(dim=(0, 1)).mean().item(),
+            "latent_std_fake": h_hat.std(dim=(0, 1)).mean().item(),
+            "d_real_prob": d_real,
+            "d_fake_prob": d_fake,
+        }
+
+    # -------------------------------------------------------------- save / load
+    def _config(self) -> Dict[str, Union[int, float, None]]:
+        return dict(
+            feature_dim=self.feature_dim, seq_len=self.seq_len, hidden_dim=self.hidden_dim,
+            num_layers=self.num_layers, cond_dim=self.cond_dim, lr=self.lr, gamma=self.gamma,
+            w_s=self.w_s, w_v=self.w_v, grad_clip=self.grad_clip, d_threshold=self.d_threshold,
+        )
+
+    def save(self, path: str) -> None:
+        """Save network weights and constructor settings (optimiser state is not saved)."""
+        torch.save(
+            {
+                "config": self._config(),
+                "state": {
+                    "embedder": self.embedder.state_dict(),
+                    "recovery": self.recovery.state_dict(),
+                    "generator": self.generator.state_dict(),
+                    "supervisor": self.supervisor.state_dict(),
+                    "discriminator": self.discriminator.state_dict(),
+                },
+            },
+            path,
+        )
+
+    @classmethod
+    def load(cls, path: str, device: Optional[torch.device] = None) -> "TimeGAN":
+        device = device or get_device()
+        ckpt = torch.load(path, map_location=device)
+        model = cls(**ckpt["config"], device=device)
+        for name, state in ckpt["state"].items():
+            getattr(model, name).load_state_dict(state)
+        return model

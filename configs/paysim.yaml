@@ -1,0 +1,36 @@
+# PaySim mobile-money simulation. ~6.3M rows, ~0.13% fraud (only in TRANSFER / CASH_OUT).
+# NOTE: written from the public dataset description and NOT yet run against the real file.
+# Check the CSV filename and columns, then run the config tests before training.
+name: paysim
+path: data/raw/PS_20174392719_1491204439457_log.csv
+label_col: isFraud
+time_col: step          # hourly step (1..743); many rows share a step, ties keep file order
+delta_time: true
+drop_cols:
+  - nameOrig            # identifiers: never feed these to the model
+  - nameDest
+  - isFlaggedFraud      # rule-based flag, label-adjacent
+log1p_cols:
+  - amount
+  - oldbalanceOrg
+  - newbalanceOrig
+  - oldbalanceDest
+  - newbalanceDest
+one_hot:
+  type: [CASH_IN, CASH_OUT, DEBIT, PAYMENT, TRANSFER]
+max_rows: 1000000       # PLACEHOLDER: contiguous early slice; decide after inspecting the data
+
+seq_len: 24
+stride: 1
+eval_stride: 1
+gap: null
+val_frac: 0.1
+test_frac: 0.2
+label_mode: any
+
+notes: >
+  Open decisions before the first real run: (1) whether nameOrig repeats often
+  enough to window per customer, otherwise window consecutive rows or aggregate
+  per step; (2) the max_rows subset; (3) the balance columns are partly
+  deterministic given amount, which can make the real-data baseline unusually
+  high, so report it as a dataset property.
