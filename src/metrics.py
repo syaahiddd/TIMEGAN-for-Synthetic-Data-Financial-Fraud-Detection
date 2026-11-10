@@ -1,222 +1,325 @@
 """
-Tri-Pillar evaluation metrics for synthetic financial time-series:
-1. Fidelity: PCA & t-SNE visual distribution alignment
-2. Temporal Realism: Discriminative score via a 2-layer post-hoc GRU
-3. Privacy Preservation: Distance to Closest Record (DCR) empirical leakage
+Evaluation metrics for synthetic financial time-series.
+
+1. Fidelity (visual):     PCA (fit on real data only) and t-SNE overlap plots
+2. Fidelity (statistical): per-feature KS statistics, autocorrelation (ACF) distance,
+                          cross-feature correlation distance
+3. Temporal realism:      post-hoc GRU discriminative score (non-overlapping windows, seeds)
+4. Privacy:               Distance to Closest Record (DCR) against the FULL training set,
+                          with a real-holdout baseline
+
+All functions take windows of shape (N, T, D). DCR is empirical evidence about
+memorisation, not a privacy guarantee.
 """
 
+import warnings
+from typing import Dict, Optional, Sequence
+
 import numpy as np
-import matplotlib.pyplot as plt
+from scipy.stats import ks_2samp
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
-from typing import Tuple, Dict, Optional
+from sklearn.neighbors import NearestNeighbors
+
+try:  # torch is only needed for the discriminative score
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, TensorDataset
+
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover - exercised only on machines without torch
+    _HAS_TORCH = False
+
+
+def _flat(a: np.ndarray) -> np.ndarray:
+    return np.asarray(a, dtype=np.float32).reshape(len(a), -1)
+
+
+def _subsample(a: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+    if len(a) <= n:
+        return a
+    return a[rng.choice(len(a), size=n, replace=False)]
 
 
 # -------------------------------------------------------------------------
-# 1. Fidelity: Dimensionality Reduction (PCA & t-SNE)
+# 1. Fidelity: PCA & t-SNE
 # -------------------------------------------------------------------------
 
 def evaluate_distribution_overlap(
     real_data: np.ndarray,
     synth_data: np.ndarray,
     n_samples: int = 1000,
-    save_path: Optional[str] = None
-) -> None:
+    save_path: Optional[str] = None,
+    seed: int = 0,
+    real_labels: Optional[np.ndarray] = None,
+    synth_labels: Optional[np.ndarray] = None,
+    n_fraud: int = 300,
+) -> Dict[str, float]:
     """
-    Flattens 3D sequences into 2D and generates PCA and t-SNE projections 
-    to visually assess distribution overlap.
-    """
-    n_eval = min(len(real_data), len(synth_data), n_samples)
-    idx_real = np.random.choice(len(real_data), n_eval, replace=False)
-    idx_synth = np.random.choice(len(synth_data), n_eval, replace=False)
+    PCA (fitted on real data only, synthetic projected onto it) and t-SNE (joint) plots.
 
-    real_flat = real_data[idx_real].reshape(n_eval, -1)
-    synth_flat = synth_data[idx_synth].reshape(n_eval, -1)
+    If labels are given, ``n_samples`` normal windows plus up to ``n_fraud`` fraud windows are
+    drawn from each of real and synthetic data, and fraud windows are drawn as crosses, so
+    class-conditional generation can be inspected.
+    """
+    import matplotlib.pyplot as plt
+
+    rng = np.random.default_rng(seed)
+
+    def _pick(data, labels):
+        if labels is None:
+            idx = rng.choice(len(data), size=min(n_samples, len(data)), replace=False)
+            return data[idx], np.zeros(len(idx), dtype=int)
+        labels = np.asarray(labels).astype(int)
+        neg, pos = np.where(labels == 0)[0], np.where(labels == 1)[0]
+        i_neg = rng.choice(neg, size=min(n_samples, len(neg)), replace=False)
+        i_pos = rng.choice(pos, size=min(n_fraud, len(pos)), replace=False) if len(pos) else pos
+        idx = np.concatenate([i_neg, i_pos])
+        return data[idx], labels[idx]
+
+    real, real_y = _pick(real_data, real_labels)
+    synth, synth_y = _pick(synth_data, synth_labels)
+    real_flat, synth_flat = _flat(real), _flat(synth)
+
+    pca = PCA(n_components=2, random_state=seed).fit(real_flat)
+    p_real, p_synth = pca.transform(real_flat), pca.transform(synth_flat)
 
     combined = np.vstack([real_flat, synth_flat])
-    labels = np.array([0] * n_eval + [1] * n_eval)
-
-    # 1. PCA
-    pca = PCA(n_components=2)
-    pca_results = pca.fit_transform(combined)
-
-    # 2. t-SNE
-    tsne = TSNE(n_components=2, perplexity=30, n_iter=1000, random_state=42)
-    tsne_results = tsne.fit_transform(combined)
+    perplexity = min(30, max(5, (len(combined) - 1) // 3))
+    t_all = TSNE(n_components=2, perplexity=perplexity, init="pca", random_state=seed).fit_transform(combined)
+    t_real, t_synth = t_all[: len(real_flat)], t_all[len(real_flat):]
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
-    # Plot PCA
-    axes[0].scatter(pca_results[labels == 0, 0], pca_results[labels == 0, 1], c='royalblue', alpha=0.35, label='Real')
-    axes[0].scatter(pca_results[labels == 1, 0], pca_results[labels == 1, 1], c='crimson', alpha=0.35, label='Synthetic')
-    axes[0].set_title(f"PCA Projection (Explained Var: {pca.explained_variance_ratio_.sum():.2%})")
-    axes[0].set_xlabel("Principal Component 1")
-    axes[0].set_ylabel("Principal Component 2")
-    axes[0].legend()
-    axes[0].grid(True, linestyle='--', alpha=0.5)
-
-    # Plot t-SNE
-    axes[1].scatter(tsne_results[labels == 0, 0], tsne_results[labels == 0, 1], c='royalblue', alpha=0.35, label='Real')
-    axes[1].scatter(tsne_results[labels == 1, 0], tsne_results[labels == 1, 1], c='crimson', alpha=0.35, label='Synthetic')
-    axes[1].set_title("t-SNE Manifold Representation")
-    axes[1].set_xlabel("Dimension 1")
-    axes[1].set_ylabel("Dimension 2")
-    axes[1].legend()
-    axes[1].grid(True, linestyle='--', alpha=0.5)
-
+    for ax, (a_real, a_synth), title in (
+        (axes[0], (p_real, p_synth),
+         f"PCA fitted on real data (explained var: {pca.explained_variance_ratio_.sum():.1%})"),
+        (axes[1], (t_real, t_synth), "t-SNE (joint embedding)"),
+    ):
+        for pts, ys, color, name in ((a_real, real_y, "royalblue", "Real"), (a_synth, synth_y, "crimson", "Synthetic")):
+            ax.scatter(pts[ys == 0, 0], pts[ys == 0, 1], c=color, alpha=0.3, s=12, label=f"{name}")
+            if (ys == 1).any():
+                ax.scatter(pts[ys == 1, 0], pts[ys == 1, 1], c=color, marker="x", s=36, label=f"{name} fraud")
+        ax.set_title(title)
+        ax.grid(True, linestyle="--", alpha=0.5)
+        ax.legend()
+    axes[0].set_xlabel("PC 1"); axes[0].set_ylabel("PC 2")
+    axes[1].set_xlabel("Dim 1"); axes[1].set_ylabel("Dim 2")
     plt.tight_layout()
     if save_path:
-        plt.savefig(save_path, dpi=300)
+        plt.savefig(save_path, dpi=200)
         print(f"Distribution plot saved to: {save_path}")
-    plt.close()
+    plt.close(fig)
+    return {"pca_explained_variance": float(pca.explained_variance_ratio_.sum())}
 
 
 # -------------------------------------------------------------------------
-# 2. Fidelity: Post-Hoc Discriminative Score
+# 2. Fidelity: statistical checks
 # -------------------------------------------------------------------------
 
-class PostHocDiscriminator(nn.Module):
-    """Auxiliary classifier to measure synthetic distinguishability."""
-    def __init__(self, input_dim: int, hidden_dim: int = 32):
-        super().__init__()
-        self.gru = nn.GRU(input_dim, hidden_dim, num_layers=2, batch_first=True)
-        self.fc = nn.Linear(hidden_dim, 1)
+def ks_feature_scores(
+    real_data: np.ndarray, synth_data: np.ndarray, max_samples: int = 50000, seed: int = 0
+) -> Dict[str, object]:
+    """Two-sample KS statistic per feature, pooling values over time. 0 = identical marginals."""
+    rng = np.random.default_rng(seed)
+    d = real_data.shape[2]
+    r = _subsample(np.asarray(real_data).reshape(-1, d), max_samples, rng)
+    s = _subsample(np.asarray(synth_data).reshape(-1, d), max_samples, rng)
+    stats = np.array([ks_2samp(r[:, j], s[:, j]).statistic for j in range(d)])
+    return {"ks_mean": float(stats.mean()), "ks_max": float(stats.max()), "per_feature": stats}
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out, _ = self.gru(x)
-        logits = self.fc(out[:, -1, :])  # Final temporal hidden state
-        return logits
+
+def _mean_acf(x: np.ndarray, max_lag: int) -> np.ndarray:
+    """Per-window autocorrelation at lags 1..max_lag averaged over windows -> (max_lag, D)."""
+    xc = x - x.mean(axis=1, keepdims=True)
+    denom = (xc ** 2).sum(axis=1)  # (N, D)
+    rows = []
+    for k in range(1, max_lag + 1):
+        num = (xc[:, :-k] * xc[:, k:]).sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r = num / denom
+        r[denom < 1e-12] = np.nan  # constant window: autocorrelation undefined
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            rows.append(np.nanmean(r, axis=0))
+    return np.stack(rows)
+
+
+def acf_distance(
+    real_data: np.ndarray, synth_data: np.ndarray, max_lag: int = 10,
+    max_windows: int = 20000, seed: int = 0,
+) -> float:
+    """Mean absolute difference between real and synthetic mean ACF over lags and features."""
+    rng = np.random.default_rng(seed)
+    max_lag = min(max_lag, real_data.shape[1] - 2)
+    a = _mean_acf(_subsample(np.asarray(real_data, dtype=np.float64), max_windows, rng), max_lag)
+    b = _mean_acf(_subsample(np.asarray(synth_data, dtype=np.float64), max_windows, rng), max_lag)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return float(np.nanmean(np.abs(a - b)))  # NaN if the ACF is undefined everywhere
+
+
+def cross_correlation_distance(
+    real_data: np.ndarray, synth_data: np.ndarray, max_samples: int = 100000, seed: int = 0
+) -> float:
+    """Mean absolute difference between the real and synthetic feature-correlation matrices."""
+    rng = np.random.default_rng(seed)
+    d = real_data.shape[2]
+
+    def _corr(a):
+        flat = _subsample(np.asarray(a, dtype=np.float64).reshape(-1, d), max_samples, rng)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            c = np.corrcoef(flat, rowvar=False)
+        return np.nan_to_num(c, nan=0.0)
+
+    diff = np.abs(_corr(real_data) - _corr(synth_data))
+    return float(diff[np.triu_indices(d, k=1)].mean())
+
+
+# -------------------------------------------------------------------------
+# 3. Temporal realism: post-hoc discriminative score
+# -------------------------------------------------------------------------
+
+if _HAS_TORCH:
+
+    class PostHocDiscriminator(nn.Module):
+        """Auxiliary classifier to measure how distinguishable synthetic data is."""
+
+        def __init__(self, input_dim: int, hidden_dim: int = 32):
+            super().__init__()
+            self.gru = nn.GRU(input_dim, hidden_dim, num_layers=2, batch_first=True)
+            self.fc = nn.Linear(hidden_dim, 1)
+
+        def forward(self, x: "torch.Tensor") -> "torch.Tensor":
+            out, _ = self.gru(x)
+            return self.fc(out[:, -1, :])
 
 
 def compute_discriminative_score(
     real_data: np.ndarray,
     synth_data: np.ndarray,
     epochs: int = 15,
-    batch_size: int = 64,
-    device: Optional[torch.device] = None
-) -> float:
+    batch_size: int = 128,
+    device: Optional["torch.device"] = None,
+    seeds: Sequence[int] = (0,),
+    real_stride: int = 1,
+    max_samples: int = 20000,
+) -> Dict[str, object]:
     """
-    Trains a separate GRU classifier to predict whether a sequence is real (0) or synthetic (1).
-    Returns absolute difference from random guess (|accuracy - 0.5|).
-    Ideal score: 0.00 (completely indistinguishable).
+    Train a GRU to tell real (0) from synthetic (1); score = |test accuracy - 0.5|
+    (0 = indistinguishable, 0.5 = perfectly separable).
+
+    ``real_stride``: if the real windows overlap (stride 1), pass ``real_stride=seq_len`` so the
+    classifier is trained and tested on non-overlapping real windows; otherwise neighbouring
+    near-identical windows land in both train and test and inflate the score.
     """
-    device = device or (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
-    n_samples = min(len(real_data), len(synth_data))
+    if not _HAS_TORCH:
+        raise ImportError("compute_discriminative_score requires PyTorch")
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    x = np.concatenate([real_data[:n_samples], synth_data[:n_samples]], axis=0)
-    y = np.array([0] * n_samples + [1] * n_samples, dtype=np.float32)
+    real = np.asarray(real_data, dtype=np.float32)[::real_stride]
+    synth = np.asarray(synth_data, dtype=np.float32)
+    scores, accuracies = [], []
+    for seed in seeds:
+        rng = np.random.default_rng(seed)
+        torch.manual_seed(seed)
+        n = min(len(real), len(synth), max_samples)
+        r = real[rng.choice(len(real), size=n, replace=False)]
+        s = synth[rng.choice(len(synth), size=n, replace=False)]
+        x = np.concatenate([r, s])
+        y = np.concatenate([np.zeros(n), np.ones(n)]).astype(np.float32)
+        order = rng.permutation(len(x))
+        split = int(0.8 * len(x))
+        tr, te = order[:split], order[split:]
 
-    # 80/20 train/test split
-    indices = np.random.permutation(len(x))
-    split = int(len(x) * 0.8)
-    train_idx, test_idx = indices[:split], indices[split:]
+        train_loader = DataLoader(
+            TensorDataset(torch.from_numpy(x[tr]), torch.from_numpy(y[tr])),
+            batch_size=batch_size, shuffle=True,
+        )
+        test_loader = DataLoader(
+            TensorDataset(torch.from_numpy(x[te]), torch.from_numpy(y[te])), batch_size=batch_size
+        )
+        model = PostHocDiscriminator(input_dim=x.shape[2]).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+        crit = nn.BCEWithLogitsLoss()
+        model.train()
+        for _ in range(epochs):
+            for bx, by in train_loader:
+                bx, by = bx.to(device), by.to(device).unsqueeze(1)
+                opt.zero_grad()
+                crit(model(bx), by).backward()
+                opt.step()
 
-    train_ds = TensorDataset(torch.tensor(x[train_idx], dtype=torch.float32), torch.tensor(y[train_idx]))
-    test_ds = TensorDataset(torch.tensor(x[test_idx], dtype=torch.float32), torch.tensor(y[test_idx]))
+        model.eval()
+        correct = total = 0
+        with torch.no_grad():
+            for bx, by in test_loader:
+                bx, by = bx.to(device), by.to(device).unsqueeze(1)
+                correct += ((torch.sigmoid(model(bx)) >= 0.5).float() == by).sum().item()
+                total += by.size(0)
+        acc = correct / total
+        accuracies.append(acc)
+        scores.append(abs(acc - 0.5))
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
-
-    model = PostHocDiscriminator(input_dim=real_data.shape[2]).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    criterion = nn.BCEWithLogitsLoss()
-
-    model.train()
-    for _ in range(epochs):
-        for bx, by in train_loader:
-            bx, by = bx.to(device), by.to(device).unsqueeze(1)
-            optimizer.zero_grad()
-            logits = model(bx)
-            loss = criterion(logits, by)
-            loss.backward()
-            optimizer.step()
-
-    # Evaluation
-    model.eval()
-    correct, total = 0, 0
-    with torch.no_grad():
-        for bx, by in test_loader:
-            bx, by = bx.to(device), by.to(device).unsqueeze(1)
-            preds = (torch.sigmoid(model(bx)) >= 0.5).float()
-            correct += (preds == by).sum().item()
-            total += by.size(0)
-
-    accuracy = correct / total
-    disc_score = abs(accuracy - 0.5)
-    return disc_score
+    return {
+        "mean": float(np.mean(scores)),
+        "std": float(np.std(scores)),
+        "accuracy_mean": float(np.mean(accuracies)),
+        "scores": [float(v) for v in scores],
+    }
 
 
 # -------------------------------------------------------------------------
-# 3. Privacy: Distance to Closest Record (DCR)
+# 4. Privacy: Distance to Closest Record (DCR)
 # -------------------------------------------------------------------------
+
+def _nn_distance(reference: np.ndarray, queries: np.ndarray) -> np.ndarray:
+    nn_index = NearestNeighbors(n_neighbors=1, algorithm="brute", n_jobs=-1).fit(reference)
+    return nn_index.kneighbors(queries, return_distance=True)[0].ravel()
+
 
 def compute_dcr_metrics(
     train_data: np.ndarray,
     synth_data: np.ndarray,
     test_data: np.ndarray,
-    n_sample: int = 500
+    n_query: int = 2000,
+    seed: int = 0,
 ) -> Dict[str, float]:
     """
-    Computes minimum Euclidean distance from synthetic samples to real training vs. holdout test records.
-    If DCR_train << DCR_test, the generator is memorizing the training data (privacy leak).
+    Distance to Closest Record, computed against the FULL training set.
+
+    * ``dcr_synth_*``: distance from synthetic windows to their nearest real training window.
+    * ``dcr_holdout_*``: baseline, the same distance for genuinely new real windows (test set).
+      This is what "not memorised" looks like for this dataset.
+    * ``dcr_ratio`` = mean synthetic / mean holdout. About 1 or above is healthy; well below 1
+      means synthetic windows sit closer to training data than new real data does.
+    * ``share_below_holdout_p5``: share of synthetic windows closer to the training set than the
+      5th percentile of the holdout distances (about 0.05 if equally distributed).
+    * ``share_closer_to_train``: fraction of synthetic windows closer to a random training subset
+      than to a same-sized subset of the test set (about 0.5 if no memorisation).
     """
-    n_eval = min(len(train_data), len(synth_data), len(test_data), n_sample)
+    rng = np.random.default_rng(seed)
+    train = _flat(train_data)
+    test = _flat(test_data)
+    synth_q = _flat(_subsample(np.asarray(synth_data), n_query, rng))
+    test_q = _flat(_subsample(np.asarray(test_data), n_query, rng))
 
-    train_flat = train_data[:n_eval].reshape(n_eval, -1)
-    synth_flat = synth_data[:n_eval].reshape(n_eval, -1)
-    test_flat = test_data[:n_eval].reshape(n_eval, -1)
+    d_synth = _nn_distance(train, synth_q)
+    d_holdout = _nn_distance(train, test_q)
 
-    # Pairwise minimum distance from synthetic to train
-    dists_train = []
-    dists_test = []
+    m = min(len(train), len(test))
+    train_ref = train[rng.choice(len(train), size=m, replace=False)]
+    test_ref = test[rng.choice(len(test), size=m, replace=False)]
+    d_to_train_ref = _nn_distance(train_ref, synth_q)
+    d_to_test_ref = _nn_distance(test_ref, synth_q)
 
-    for s in synth_flat:
-        d_tr = np.min(np.linalg.norm(train_flat - s, axis=1))
-        d_te = np.min(np.linalg.norm(test_flat - s, axis=1))
-        dists_train.append(d_tr)
-        dists_test.append(d_te)
-
-    dcr_train_mean = float(np.mean(dists_train))
-    dcr_test_mean = float(np.mean(dists_test))
-    
-    # 5th percentile reveals extreme memorization risks
-    dcr_5th_pct_train = float(np.percentile(dists_train, 5))
-
+    holdout_p5 = float(np.percentile(d_holdout, 5))
     return {
-        "dcr_train_mean": dcr_train_mean,
-        "dcr_test_mean": dcr_test_mean,
-        "dcr_ratio": dcr_train_mean / (dcr_test_mean + 1e-8),
-        "dcr_5th_percentile_train": dcr_5th_pct_train
+        "dcr_synth_mean": float(d_synth.mean()),
+        "dcr_synth_p5": float(np.percentile(d_synth, 5)),
+        "dcr_holdout_mean": float(d_holdout.mean()),
+        "dcr_holdout_p5": holdout_p5,
+        "dcr_ratio": float(d_synth.mean() / (d_holdout.mean() + 1e-12)),
+        "share_below_holdout_p5": float((d_synth < holdout_p5).mean()),
+        "share_closer_to_train": float((d_to_train_ref < d_to_test_ref).mean()),
     }
-
-
-# -------------------------------------------------------------------------
-# Verification Runner
-# -------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    print("Testing metrics module verification...")
-
-    # Mock real, synthetic, and test sequences (N=100, T=24, D=5)
-    np.random.seed(42)
-    mock_real = np.random.uniform(0.1, 0.9, size=(100, 24, 5)).astype(np.float32)
-    mock_synth = mock_real + np.random.normal(0, 0.05, size=(100, 24, 5)).astype(np.float32)
-    mock_test = np.random.uniform(0.1, 0.9, size=(100, 24, 5)).astype(np.float32)
-
-    # 1. Test DCR
-    dcr_results = compute_dcr_metrics(mock_real, mock_synth, mock_test, n_sample=50)
-    print("\n[Privacy] DCR Results:")
-    for k, v in dcr_results.items():
-        print(f"  {k}: {v:.4f}")
-
-    # 2. Test Discriminative Score
-    disc_score = compute_discriminative_score(mock_real, mock_synth, epochs=2, batch_size=32)
-    print(f"\n[Fidelity] Post-Hoc Discriminative Score (|Acc - 0.5|): {disc_score:.4f}")
-
-    # 3. Test PCA / t-SNE Plotting
-    evaluate_distribution_overlap(mock_real, mock_synth, n_samples=50, save_path="results/figures/test_overlap.png")
-
-    print("\nAll metrics functions verified successfully.")
