@@ -155,3 +155,13 @@ def test_parity_table_arithmetic():
     assert par.loc[("A", "precision"), "relative_gap"] == pytest.approx(0.025)
     assert bool(par.loc[("A", "precision"), "within_target"])
     assert not bool(par.loc[("B", "precision"), "within_target"])
+
+
+def test_parity_is_two_sided_so_a_degenerate_high_score_is_not_parity():
+    rows = []
+    for scenario, vals in (("REF", [0.8, 0.7, 0.8, 0.9, 0.7]), ("HIGH", [0.8, 0.9, 0.8, 0.9, 0.7])):
+        for m, v in zip(METRICS, vals):
+            rows.append(dict(scenario=scenario, metric=m, mean=v, std=0.0))
+    par = parity_table(pd.DataFrame(rows), reference="REF", target=0.05).set_index(["scenario", "metric"])
+    assert par.loc[("HIGH", "recall"), "relative_gap"] < 0          # better than the reference ...
+    assert not bool(par.loc[("HIGH", "recall"), "within_target"])  # ... but not "within 5%"

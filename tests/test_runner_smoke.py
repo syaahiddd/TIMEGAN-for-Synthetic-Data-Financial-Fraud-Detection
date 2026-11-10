@@ -28,8 +28,11 @@ class _FakeTimeGAN:
         self.feature_dim, self.seq_len, self.cond_dim = feature_dim, seq_len, cond_dim
         self.mu = {0: 0.5, 1: 0.5}
         self.rng = np.random.default_rng(seed)
+        self.step_cond = bool(kw.get("step_cond", False))
 
     def fit(self, data, labels=None, **kw):
+        if labels.ndim > 1:                       # per-row flags -> window label
+            labels = labels.reshape(len(labels), -1).max(axis=1)
         for c in (0, 1):
             self.mu[c] = data[labels == c].mean(axis=0)
         return {k: [0.5, 0.4, 0.3] for k in HISTORY_KEYS}
@@ -38,7 +41,9 @@ class _FakeTimeGAN:
         noise = 0.05 * self.rng.normal(size=(n, self.seq_len, self.feature_dim))
         return np.clip(self.mu[c] + noise, 0, 1).astype(np.float32)
 
-    def generate_balanced(self, n_normal, n_fraud, seed=None):
+    def generate_balanced(self, n_normal, n_fraud, seed=None, fraud_masks=None):
+        if self.step_cond:
+            assert fraud_masks is not None and fraud_masks.shape[1] == self.seq_len
         x = np.concatenate([self._draw(n_normal, 0), self._draw(n_fraud, 1)])
         y = np.concatenate([np.zeros(n_normal, int), np.ones(n_fraud, int)])
         order = np.random.default_rng(seed).permutation(len(y))
@@ -97,6 +102,7 @@ def test_run_experiment_smoke_end_to_end(tmp_path, monkeypatch):
     assert report["n_features"] == 30
     assert report["split_meta"]["train"]["fraud_rows"] > 0
     assert set(report["fidelity"]) == {"normal", "fraud"}
+    assert set(report["class_separability"]) == {"real_train_cv_auc", "synthetic_cv_auc"}
     assert 0.0 <= report["privacy"]["all"]["share_closer_to_train"] <= 1.0
 
     bench = pd.read_csv(out / "benchmark.csv")

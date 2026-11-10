@@ -22,11 +22,16 @@ synthetic data** works on real data (TSTR) compared with one trained on real dat
 * **Chronological split with a gap**: `[train | gap | validation | gap | test]`; the gap rows are
   discarded. Windows are built inside each split, so none spans two splits.
 * **The scaler is fitted on training rows only**; validation/test values are clipped to its range.
-* **Class-conditional generation**: the fraud/normal label is fed to the embedder, generator and
-  discriminator; the synthetic set has an explicit class mix (`--fraud-share`), so synthetic
-  labels are correct by construction.
+* **Class-conditional generation**: a fraud flag for every row of the window (`--cond step`, the
+  default) or one label per window (`--cond window`) is fed to the embedder, generator and
+  discriminator; a window is "fraud" when any row is, usually 1 row in 24, so per-row flags carry
+  far more signal. Fraud windows are oversampled per batch (`--fraud-oversample`). The synthetic
+  set has an explicit class mix (`--fraud-share`), so synthetic labels are correct by construction.
+  `class_separability` in `metrics.json` checks that synthetic fraud and normal windows differ.
 * **Same classifier, hyper-parameters and class-weighting for every scenario**; the decision
   threshold is chosen on the real *validation* split, never on the test set.
+* **Parity** is two-sided: a scenario more than 5% above TRTR (e.g. a degenerate threshold that
+  flags everything) is not "within the target".
 * **Scenarios**: TRTR (real), TSTR (synthetic), TSRTR (real + synthetic fraud), SMOTE (real).
   Mean and std over seeds, moving-block bootstrap 95% interval, and a gap-to-TRTR table with the
   5% target. PR-AUC is the primary metric for rare-event data.

@@ -238,3 +238,16 @@ def test_rows_are_sorted_by_time_with_stable_ties():
     features, labels, names = prepare_dataframe(df, cfg)
     assert features[:, 0].tolist() == [20.0, 40.0, 10.0, 30.0]   # ties keep file order
     assert labels.tolist() == [0, 1, 0, 0]
+
+
+def test_per_row_labels_in_training_windows_match_window_labels():
+    rng = np.random.default_rng(0)
+    n = 400
+    feats = rng.random((n, 3))
+    labels = np.zeros(n, dtype=int)
+    labels[[50, 51, 200, 300]] = 1
+    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=10, gap=10, val_frac=0.1, test_frac=0.2)
+    assert sp.s_train.shape == (len(sp.x_train), 10)
+    np.testing.assert_array_equal(sp.s_train.max(axis=1).astype(int), sp.y_train)
+    lo, hi = sp.meta["train"]["row_range"]
+    assert int(sp.s_train[0].sum()) == int(labels[lo:lo + 10].sum())
