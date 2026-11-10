@@ -96,6 +96,9 @@ class WindowedSplits:
     scaler: MinMaxScaler   # fitted on training rows only
     feature_names: List[str]
     meta: Dict[str, Any] = field(default_factory=dict)
+    # Per-row fraud flags inside every training window, shape (N, seq_len): lets the GAN be
+    # conditioned on *which* row is fraud instead of a single window label.
+    s_train: Optional[np.ndarray] = None
 
     def summary(self) -> str:
         lines = [f"{'split':<6} {'rows':>9} {'fraud rows':>11} {'windows':>9} {'fraud win.':>11}"]
@@ -199,6 +202,10 @@ def split_and_window(
         return x, y, idx
 
     x_tr, y_tr, i_tr = _make("train", train_rng, stride)
+    s_tr = np.ascontiguousarray(
+        sliding_window_view(labels[train_rng[0]:train_rng[1]], window_shape=seq_len)[::stride],
+        dtype=np.float32,
+    )
     x_va, y_va, i_va = _make("val", val_rng, eval_stride)
     x_te, y_te, i_te = _make("test", test_rng, eval_stride)
 
@@ -211,7 +218,7 @@ def split_and_window(
     return WindowedSplits(
         x_train=x_tr, y_train=y_tr, x_val=x_va, y_val=y_va, x_test=x_te, y_test=y_te,
         idx_train=i_tr, idx_val=i_va, idx_test=i_te,
-        scaler=scaler, feature_names=list(feature_names), meta=meta,
+        scaler=scaler, feature_names=list(feature_names), meta=meta, s_train=s_tr,
     )
 
 

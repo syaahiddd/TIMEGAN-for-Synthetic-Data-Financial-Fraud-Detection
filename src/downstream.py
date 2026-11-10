@@ -301,8 +301,9 @@ def parity_table(
 ) -> pd.DataFrame:
     """
     Relative gap to the reference scenario per metric: (reference - scenario) / reference.
-    ``within_target`` is True when the scenario is at most ``target`` (default 5%) below the
-    reference (being better than the reference also counts).
+    ``within_target`` is True when the scenario is within ``target`` (default 5%) of the reference
+    in EITHER direction: a scenario far above the reference (e.g. recall 0.82 vs 0.71 because
+    the threshold flags almost everything) is a degenerate result, not parity.
     """
     ref = results[results["scenario"] == reference].set_index("metric")["mean"]
     rows = []
@@ -314,6 +315,6 @@ def parity_table(
             gap = (ref[m] - cur[m]) / ref[m] if ref[m] and not np.isnan(ref[m]) else np.nan
             rows.append(dict(
                 scenario=scenario, metric=m, reference=float(ref[m]), value=float(cur[m]),
-                relative_gap=float(gap), within_target=bool(gap <= target) if not np.isnan(gap) else False,
+                relative_gap=float(gap), within_target=bool(abs(gap) <= target) if not np.isnan(gap) else False,
             ))
     return pd.DataFrame(rows)

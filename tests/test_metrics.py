@@ -125,3 +125,15 @@ def test_discriminative_score_separates_obviously_different_data():
     real, synth = _windows(400, 0), _windows(400, 1, shift=2.0)
     out = compute_discriminative_score(real, synth, epochs=3, seeds=(0, 1))
     assert out["mean"] > 0.3 and len(out["scores"]) == 2
+
+
+def test_class_separability_detects_signal_and_noise():
+    from src.metrics import class_separability
+
+    rng = np.random.default_rng(0)
+    y = (rng.random(600) < 0.3).astype(int)
+    x = rng.random((600, 8, 3)).astype(np.float32)
+    assert class_separability(x, y) < 0.65                       # labels unrelated to features
+    x[y == 1, :, 0] += 0.5
+    assert class_separability(x, y) > 0.9                        # clear signal
+    assert np.isnan(class_separability(x, np.zeros(600, dtype=int)))   # single class

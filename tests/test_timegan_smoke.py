@@ -115,3 +115,56 @@ def test_diagnostics_returns_probabilities():
     d = model.diagnostics(x, y, n=64)
     assert 0.0 <= d["d_real_prob"] <= 1.0 and 0.0 <= d["d_fake_prob"] <= 1.0
     assert d["latent_std_real"] >= 0 and d["latent_std_fake"] >= 0
+
+
+def _step_data(n=256, seed=0):
+    x, y = _data(n, seed)
+    steps = np.zeros((n, T), dtype=np.float32)
+    rng = np.random.default_rng(seed + 1)
+    for i in np.flatnonzero(y == 1):
+        steps[i, rng.integers(0, T)] = 1.0
+    return x, steps
+
+
+def test_step_conditioned_model_fits_samples_and_roundtrips(tmp_path):
+    x, steps = _step_data()
+    model = _model(step_cond=True)
+    _fit(model, x, steps)
+    pool = steps[steps.max(axis=1) > 0]
+    xs, ys = model.generate_balanced(20, 10, seed=0, fraud_masks=pool)
+    assert xs.shape == (30, T, D) and int(ys.sum()) == 10 and np.isfinite(xs).all()
+    with pytest.raises(ValueError):
+        model.generate_balanced(5, 5)                                # masks are required
+    with pytest.raises(ValueError):
+        model.sample(5, condition=1.0)                               # scalar label is not a mask
+    path = str(tmp_path / "step.pt")
+    model.save(path)
+    assert TimeGAN.load(path, device=torch.device("cpu")).step_cond is True
+    assert model.diagnostics(x, steps, n=32)["d_real_prob"] >= 0.0
+
+
+def test_step_cond_requires_cond_dim_one():
+    with pytest.raises(ValueError):
+        TimeGAN(feature_dim=D, seq_len=T, hidden_dim=8, num_layers=2, cond_dim=0, step_cond=True,
+                device=torch.device("cpu"))
+
+
+def test_fraud_oversampling_runs_and_validates():
+    x, y = _data()
+    _fit_kw = dict(batch_size=64, pretrain_epochs=1, joint_epochs=1, verbose_every=100)
+    hist = _model().fit(x, y, fraud_oversample=0.5, **_fit_kw)
+    assert np.isfinite(hist["g_loss"]).all()
+    with pytest.raises(ValueError):
+        _model().fit(x, y, fraud_oversample=1.5, **_fit_kw)
+    with pytest.raises(ValueError):
+        _model(cond_dim=0).fit(x, None, fraud_oversample=0.5, **_fit_kw)
+
+
+def test_pretraining_stops_on_a_plateau():
+    assert TimeGAN._plateaued([1.0, 0.5, 0.4, 0.4, 0.399, 0.399], patience=3, tol=0.01)
+    assert not TimeGAN._plateaued([1.0, 0.8, 0.6, 0.4, 0.2], patience=3, tol=0.01)
+    assert not TimeGAN._plateaued([1.0, 1.0, 1.0], patience=0, tol=0.01)    # disabled
+    x, y = _data()
+    hist = _model().fit(x, y, batch_size=64, pretrain_epochs=40, joint_epochs=1,
+                        pretrain_patience=2, pretrain_tol=0.99, verbose_every=100)
+    assert len(hist["e_loss"]) < 40                                          # stopped early

@@ -28,6 +28,7 @@ from src.data_loader import load_dataset  # noqa: E402
 from src.downstream import DownstreamBenchmark, parity_table, summary_table  # noqa: E402
 from src.metrics import (  # noqa: E402
     acf_distance,
+    class_separability,
     compute_dcr_metrics,
     compute_discriminative_score,
     cross_correlation_distance,
@@ -44,10 +45,19 @@ def parse_args():
     p.add_argument("--data-root", default=ROOT, help="folder the config's 'path' is relative to")
     p.add_argument("--hidden-dim", type=int, default=None, help="default: 4 x number of features")
     p.add_argument("--batch-size", type=int, default=128)
-    p.add_argument("--pretrain-epochs", type=int, default=50)
-    p.add_argument("--joint-epochs", type=int, default=100)
+    p.add_argument("--pretrain-epochs", type=int, default=200,
+                   help="maximum length of phases 1 and 2 (they stop earlier on a plateau)")
+    p.add_argument("--pretrain-patience", type=int, default=10,
+                   help="stop phases 1/2 when the loss improved < --pretrain-tol over this many epochs (0 = off)")
+    p.add_argument("--pretrain-tol", type=float, default=0.01)
+    p.add_argument("--joint-epochs", type=int, default=200)
+    p.add_argument("--cond", choices=("step", "window"), default="step",
+                   help="step: condition on per-row fraud flags (recommended); window: one label per window")
+    p.add_argument("--fraud-oversample", type=float, default=0.25,
+                   help="share of fraud windows per GAN batch (0 = natural class mix)")
     p.add_argument("--max-train-windows", type=int, default=None,
-                   help="randomly subsample the GAN training windows (speed)")
+                   help="subsample the GAN training windows (speed); ALL fraud windows are kept and "
+                        "only normal windows are subsampled")
     p.add_argument("--n-synth", type=int, default=100000, help="synthetic windows to generate")
     p.add_argument("--fraud-share", type=float, default=0.5, help="fraud share of the synthetic set")
     p.add_argument("--seeds", type=int, default=5, help="classifier seeds for the benchmark")
@@ -128,11 +138,15 @@ def main():
     splits = load_dataset(cfg, data_root=args.data_root)
     print(splits.summary())
     splits.save_scaler(os.path.join(out, "checkpoints", "scaler.joblib"))
-    x_train, y_train = splits.x_train, splits.y_train
+    x_train, y_train, s_train = splits.x_train, splits.y_train, splits.s_train
     if args.max_train_windows and len(x_train) > args.max_train_windows:
-        idx = np.random.default_rng(args.seed).choice(len(x_train), args.max_train_windows, replace=False)
-        x_train, y_train = x_train[idx], y_train[idx]
-        print(f"GAN training on a random subset of {len(x_train)} windows")
+        rng = np.random.default_rng(args.seed)
+        fraud_idx = np.flatnonzero(y_train == 1)
+        normal_idx = np.flatnonzero(y_train == 0)
+        n_normal = max(args.max_train_windows - len(fraud_idx), args.max_train_windows // 2)
+        idx = np.sort(np.concatenate([fraud_idx, rng.choice(normal_idx, min(n_normal, len(normal_idx)), replace=False)]))
+        x_train, y_train, s_train = x_train[idx], y_train[idx], s_train[idx]
+        print(f"GAN training on {len(x_train)} windows ({len(fraud_idx)} fraud windows kept, normal subsampled)")
     n_feat = x_train.shape[2]
     report = {"config": dataclasses.asdict(cfg), "args": vars(args), "split_meta": splits.meta,
               "n_features": n_feat, "feature_names": splits.feature_names}
@@ -145,24 +159,38 @@ def main():
     else:
         model = TimeGAN(
             feature_dim=n_feat, seq_len=cfg.seq_len, hidden_dim=args.hidden_dim or 4 * n_feat,
-            cond_dim=1, seed=args.seed, device=device,
+            cond_dim=1, step_cond=args.cond == "step", seed=args.seed, device=device,
         )
         history = model.fit(
-            x_train, y_train, batch_size=args.batch_size,
+            x_train, s_train if args.cond == "step" else y_train, batch_size=args.batch_size,
             pretrain_epochs=args.pretrain_epochs, joint_epochs=args.joint_epochs,
+            fraud_oversample=args.fraud_oversample or None,
+            pretrain_patience=args.pretrain_patience, pretrain_tol=args.pretrain_tol,
         )
         pd.DataFrame({k: pd.Series(v) for k, v in history.items()}).to_csv(os.path.join(out, "history.csv"), index=False)
         plot_history(history, os.path.join(out, "figures", "training_losses.png"))
         model.save(ckpt_path)
-    report["gan_diagnostics"] = model.diagnostics(x_train, y_train)
+    step_mode = bool(getattr(model, "step_cond", False))
+    report["gan_diagnostics"] = model.diagnostics(x_train, s_train if step_mode else y_train)
     print("Diagnostics:", report["gan_diagnostics"])
 
     # ---------------- generate ----------------
     n_fraud = int(round(args.n_synth * args.fraud_share))
-    x_syn, y_syn = model.generate_balanced(args.n_synth - n_fraud, n_fraud, seed=args.seed)
+    if step_mode:
+        x_syn, y_syn = model.generate_balanced(args.n_synth - n_fraud, n_fraud, seed=args.seed,
+                                               fraud_masks=s_train[y_train == 1])
+    else:
+        x_syn, y_syn = model.generate_balanced(args.n_synth - n_fraud, n_fraud, seed=args.seed)
     if args.save_synthetic:
         np.savez_compressed(os.path.join(out, "synthetic.npz"), x=x_syn, y=y_syn)
     print(f"Synthetic set: {x_syn.shape}, fraud share {y_syn.mean():.2f}")
+
+    # ---------------- are the synthetic classes separable, like the real ones? ----------------
+    report["class_separability"] = {
+        "real_train_cv_auc": class_separability(splits.x_train, splits.y_train, seed=args.seed),
+        "synthetic_cv_auc": class_separability(x_syn, y_syn, seed=args.seed),
+    }
+    print("Class separability (CV ROC-AUC, fraud vs normal):", report["class_separability"])
 
     # ---------------- fidelity (per class) ----------------
     real_by = {"normal": x_train[y_train == 0], "fraud": x_train[y_train == 1]}

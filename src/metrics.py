@@ -323,3 +323,38 @@ def compute_dcr_metrics(
         "share_below_holdout_p5": float((d_synth < holdout_p5).mean()),
         "share_closer_to_train": float((d_to_train_ref < d_to_test_ref).mean()),
     }
+
+
+def class_separability(
+    x: np.ndarray, y: np.ndarray, max_samples: int = 20000, folds: int = 3, seed: int = 0
+) -> float:
+    """
+    Cross-validated ROC-AUC of a classifier that separates the two classes WITHIN one dataset
+    (window summary features). Compute it on the real training windows and on the synthetic set:
+    a synthetic value near 0.5 means the label is ignored by the generator (synthetic classes
+    are not separable); a high synthetic value together with a poor TSTR means the generator
+    separates its classes by a signal that does not exist in real data.
+    Note: real fraud windows overlap heavily, so the real value is an upper bound.
+    """
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+
+    from src.downstream import extract_features
+
+    y = np.asarray(y).astype(int)
+    if len(np.unique(y)) < 2 or min(np.bincount(y)) < folds:
+        return float("nan")
+    rng = np.random.default_rng(seed)
+    if len(x) > max_samples:
+        keep = rng.choice(len(x), max_samples, replace=False)
+        x, y = x[keep], y[keep]
+        if min(np.bincount(y, minlength=2)) < folds:
+            return float("nan")
+    feats = extract_features(x)
+    aucs = []
+    for tr, te in StratifiedKFold(folds, shuffle=True, random_state=seed).split(feats, y):
+        clf = HistGradientBoostingClassifier(max_iter=100, max_depth=4, random_state=seed)
+        clf.fit(feats[tr], y[tr])
+        aucs.append(roc_auc_score(y[te], clf.predict_proba(feats[te])[:, 1]))
+    return float(np.mean(aucs))

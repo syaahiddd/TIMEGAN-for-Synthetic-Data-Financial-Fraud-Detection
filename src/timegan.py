@@ -29,7 +29,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
 
 ArrayLike = Union[np.ndarray, torch.Tensor]
 
@@ -175,6 +175,10 @@ class TimeGAN:
         seq_len:     window length.
         hidden_dim:  latent / GRU width (the paper uses roughly 4x feature_dim).
         cond_dim:    0 for unconditional; 1 for a binary label (e.g. fraud / normal).
+        step_cond:   if True (needs cond_dim == 1) the condition is a per-row fraud flag of shape
+                     (seq_len,) instead of one label per window. A window labelled "fraud" is
+                     usually 1 fraud row among 24, so a window-level label is a weak signal;
+                     per-row flags tell the model WHICH row to make fraud-like.
         gamma:       weight of the E_hat adversarial term.
         w_s, w_v:    weights of sqrt(supervised loss) and of the moment loss in the
                      generator objective (100 in the reference implementation).
@@ -189,6 +193,7 @@ class TimeGAN:
         hidden_dim: int = 32,
         num_layers: int = 3,
         cond_dim: int = 0,
+        step_cond: bool = False,
         lr: float = 1e-3,
         gamma: float = 1.0,
         w_s: float = 100.0,
@@ -205,7 +210,10 @@ class TimeGAN:
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.noise_dim = feature_dim
+        if step_cond and cond_dim != 1:
+            raise ValueError("step_cond=True needs cond_dim == 1")
         self.cond_dim = cond_dim
+        self.step_cond = bool(step_cond)
         self.lr = lr
         self.gamma = gamma
         self.w_s = w_s
@@ -265,6 +273,22 @@ class TimeGAN:
             raise ValueError("labels must be 1-D, 2-D or 3-D")
         return t
 
+    def _prep_labels(self, labels: ArrayLike, n: int) -> np.ndarray:
+        """Per-row flags (n, seq_len) -> (n, seq_len, 1) for step-conditioned models."""
+        lab = np.asarray(labels, dtype=np.float32)
+        if lab.shape == (n, self.seq_len):
+            lab = lab[..., None]
+        if lab.shape != (n, self.seq_len, 1):
+            raise ValueError(
+                f"step-conditioned model needs per-row flags of shape ({n}, {self.seq_len}), got {lab.shape}"
+            )
+        return lab
+
+    @staticmethod
+    def _plateaued(history: List[float], patience: int, tol: float) -> bool:
+        """True when the loss improved by less than ``tol`` (relative) over the last ``patience`` epochs."""
+        return patience > 0 and len(history) > patience and history[-1] > history[-1 - patience] * (1.0 - tol)
+
     @staticmethod
     def _with_cond(x: torch.Tensor, cond: Optional[torch.Tensor]) -> torch.Tensor:
         return x if cond is None else torch.cat([x, cond], dim=-1)
@@ -283,12 +307,21 @@ class TimeGAN:
         pretrain_epochs: int = 30,
         joint_epochs: int = 60,
         verbose_every: int = 5,
+        fraud_oversample: Optional[float] = None,
+        pretrain_patience: int = 0,
+        pretrain_tol: float = 0.01,
     ) -> Dict[str, List[float]]:
         """
         Three-phase training. Returns a history dict with per-epoch values:
         e_loss, s_loss (phases 1-2) and, for phase 3: g_loss (total), g_loss_u,
         g_loss_s, g_loss_v (components, summing to g_loss), d_loss, d_real_prob,
         d_fake_prob, d_update_frac, g_grad_norm (pre-clip, mean over steps).
+
+        fraud_oversample: if set (e.g. 0.25), batches are drawn so that about this share of the
+            windows contains a fraud row (with replacement); None keeps the natural class mix.
+        pretrain_patience / pretrain_tol: stop phases 1 and 2 early once the loss improved by
+            less than ``pretrain_tol`` (relative) over the last ``pretrain_patience`` epochs
+            (0 disables; ``pretrain_epochs`` is then the exact length).
         """
         data = np.asarray(data, dtype=np.float32)
         if data.ndim != 3 or data.shape[1:] != (self.seq_len, self.feature_dim):
@@ -298,15 +331,29 @@ class TimeGAN:
         if self.cond_dim > 0:
             if labels is None:
                 raise ValueError("labels are required when cond_dim > 0")
-            labels = np.asarray(labels, dtype=np.float32)
             if len(labels) != len(data):
                 raise ValueError("labels and data must have the same length")
+            labels = self._prep_labels(labels, len(data)) if self.step_cond \
+                else np.asarray(labels, dtype=np.float32)
             dataset = TensorDataset(torch.from_numpy(data), torch.from_numpy(labels))
         else:
             dataset = TensorDataset(torch.from_numpy(data))
 
         batch_size = min(batch_size, len(data))
-        dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=True)
+        sampler = None
+        if fraud_oversample is not None:
+            if self.cond_dim == 0:
+                raise ValueError("fraud_oversample needs labels (a conditional model)")
+            if not 0.0 < fraud_oversample < 1.0:
+                raise ValueError("fraud_oversample must be in (0, 1)")
+            pos = labels.reshape(len(labels), -1).max(axis=1) > 0
+            n_pos = int(pos.sum())
+            if 0 < n_pos < len(pos):
+                w = np.where(pos, fraud_oversample / n_pos, (1.0 - fraud_oversample) / (len(pos) - n_pos))
+                sampler = WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double),
+                                                num_samples=len(pos), replacement=True)
+        dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=sampler is None,
+                                sampler=sampler, drop_last=True)
         n_batches = len(dataloader)
         if n_batches == 0:
             raise ValueError("no training batches: need at least one full batch of data")
@@ -333,8 +380,12 @@ class TimeGAN:
                 self.e_opt.step()
                 total += loss_e0.item()
             history["e_loss"].append(total / n_batches)
-            if epoch % verbose_every == 0 or epoch == pretrain_epochs:
-                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_E: {history['e_loss'][-1]:.5f}")
+            stop = self._plateaued(history["e_loss"], pretrain_patience, pretrain_tol)
+            if epoch % verbose_every == 0 or epoch == pretrain_epochs or stop:
+                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_E: {history['e_loss'][-1]:.5f}"
+                      + ("  (plateau, stopping)" if stop else ""))
+            if stop:
+                break
 
         # ---------------- Phase 2: supervisor on real latents ----------------
         print(f"\n[Phase 2/3] Supervisor Latent Pretraining ({pretrain_epochs} Epochs)...")
@@ -352,8 +403,12 @@ class TimeGAN:
                 self.s_opt.step()
                 total += loss_s.item()
             history["s_loss"].append(total / n_batches)
-            if epoch % verbose_every == 0 or epoch == pretrain_epochs:
-                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_S: {history['s_loss'][-1]:.5f}")
+            stop = self._plateaued(history["s_loss"], pretrain_patience, pretrain_tol)
+            if epoch % verbose_every == 0 or epoch == pretrain_epochs or stop:
+                print(f"  Epoch {epoch:03d}/{pretrain_epochs:03d} - Loss_S: {history['s_loss'][-1]:.5f}"
+                      + ("  (plateau, stopping)" if stop else ""))
+            if stop:
+                break
 
         # ---------------- Phase 3: joint training ----------------
         print(f"\n[Phase 3/3] Joint Adversarial Training ({joint_epochs} Epochs)...")
@@ -473,11 +528,14 @@ class TimeGAN:
         if self.cond_dim > 0:
             if condition is None:
                 raise ValueError("condition labels must be provided when cond_dim > 0")
-            if np.isscalar(condition):
-                condition = np.full(num_samples, condition, dtype=np.float32)
-            condition = np.asarray(condition, dtype=np.float32)
-            if len(condition) != num_samples:
-                raise ValueError("condition must have one label per requested sample")
+            if self.step_cond:
+                condition = self._prep_labels(condition, num_samples)
+            else:
+                if np.isscalar(condition):
+                    condition = np.full(num_samples, condition, dtype=np.float32)
+                condition = np.asarray(condition, dtype=np.float32)
+                if len(condition) != num_samples:
+                    raise ValueError("condition must have one label per requested sample")
 
         self.generator.eval()
         self.supervisor.eval()
@@ -497,12 +555,27 @@ class TimeGAN:
         return np.concatenate(out, axis=0) if out else np.zeros((0, self.seq_len, self.feature_dim), np.float32)
 
     def generate_balanced(
-        self, n_normal: int, n_fraud: int, seed: Optional[int] = None
+        self, n_normal: int, n_fraud: int, seed: Optional[int] = None,
+        fraud_masks: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Sample a shuffled synthetic set with an explicit class mix; labels are the conditions."""
+        """
+        Sample a shuffled synthetic set with an explicit class mix; labels are the conditions.
+        Step-conditioned models need ``fraud_masks``, a pool of real per-row fraud flags
+        (M, seq_len); each synthetic fraud window gets a mask drawn from it, so the number and
+        position of fraud rows per window follow the real data. Normal windows get all-zero flags.
+        """
         if self.cond_dim != 1:
             raise ValueError("generate_balanced needs a conditional model with cond_dim == 1")
-        x = np.concatenate([self.sample(n_normal, condition=0.0), self.sample(n_fraud, condition=1.0)])
+        if self.step_cond:
+            if fraud_masks is None or len(fraud_masks) == 0:
+                raise ValueError("a step-conditioned model needs fraud_masks (real per-row fraud flags)")
+            pool = np.asarray(fraud_masks, dtype=np.float32)
+            rng = np.random.default_rng(seed)
+            masks = pool[rng.integers(0, len(pool), size=n_fraud)]
+            zeros = np.zeros((n_normal, self.seq_len), dtype=np.float32)
+            x = np.concatenate([self.sample(n_normal, condition=zeros), self.sample(n_fraud, condition=masks)])
+        else:
+            x = np.concatenate([self.sample(n_normal, condition=0.0), self.sample(n_fraud, condition=1.0)])
         y = np.concatenate([np.zeros(n_normal, dtype=int), np.ones(n_fraud, dtype=int)])
         order = np.random.default_rng(seed).permutation(len(y))
         return x[order], y[order]
@@ -515,7 +588,12 @@ class TimeGAN:
         x = torch.as_tensor(np.asarray(data, dtype=np.float32)[idx], device=self.device)
         cond = None
         if self.cond_dim > 0:
-            cond = self._format_condition(None if labels is None else np.asarray(labels)[idx])
+            if labels is None:
+                cond = self._format_condition(None)
+            elif self.step_cond:
+                cond = self._format_condition(self._prep_labels(np.asarray(labels)[idx], len(idx)))
+            else:
+                cond = self._format_condition(np.asarray(labels)[idx])
         h = self.embedder(self._with_cond(x, cond))
         z = self._with_cond(self._sample_noise(len(idx)), cond)
         h_hat = self.supervisor(self.generator(z))
@@ -532,7 +610,7 @@ class TimeGAN:
     def _config(self) -> Dict[str, Union[int, float, None]]:
         return dict(
             feature_dim=self.feature_dim, seq_len=self.seq_len, hidden_dim=self.hidden_dim,
-            num_layers=self.num_layers, cond_dim=self.cond_dim, lr=self.lr, gamma=self.gamma,
+            num_layers=self.num_layers, cond_dim=self.cond_dim, step_cond=self.step_cond, lr=self.lr, gamma=self.gamma,
             w_s=self.w_s, w_v=self.w_v, grad_clip=self.grad_clip, d_threshold=self.d_threshold,
         )
 
