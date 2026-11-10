@@ -1,0 +1,24 @@
+# Kaggle "Credit Card Fraud Detection" (ULB). 284,807 rows, 492 frauds.
+# Features: V1..V28 (PCA-anonymised), Amount, plus engineered delta_time.
+name: creditcard
+path: data/raw/creditcard.csv
+label_col: Class
+time_col: Time          # seconds since first transaction; used only for sorting and delta_time
+delta_time: true
+drop_cols: []
+log1p_cols: [Amount]
+one_hot: {}
+max_rows: null
+
+seq_len: 24
+stride: 1
+eval_stride: 1
+gap: null               # null -> seq_len rows dropped between train/val/test
+val_frac: 0.1
+test_frac: 0.2
+label_mode: any         # window is fraud if any of its 24 rows is fraud
+
+notes: >
+  There are no customer IDs, so a window is 24 consecutive transactions from
+  unrelated cardholders (market-level ordering, not per-customer behaviour).
+  State this as a limitation in the report.

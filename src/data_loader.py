@@ -4,10 +4,16 @@ Handles MinMax feature scaling, rolling-window tensor construction,
 synthetic-to-original scale inversions, and dynamic financial fraud dataset ingestion.
 """
 
+import warnings
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 from sklearn.preprocessing import MinMaxScaler
-from typing import Tuple, List, Optional
+
+from src.config import DatasetConfig, VALID_LABEL_MODES
 
 
 class FinancialTimeSeriesLoader:
@@ -41,20 +47,270 @@ class FinancialTimeSeriesLoader:
         return denorm.reshape(n_samples, t_steps, n_feats)
 
     def build_sliding_windows(self, scaled_array: np.ndarray, stride: int = 1) -> np.ndarray:
-        total_steps, n_features = scaled_array.shape
-        if total_steps < self.seq_len:
+        return build_windows(scaled_array, self.seq_len, stride)
+
+
+# ---------------------------------------------------------------------------
+# Config-driven, leakage-safe pipeline (use this for all experiments)
+# ---------------------------------------------------------------------------
+
+def build_windows(array: np.ndarray, seq_len: int, stride: int = 1) -> np.ndarray:
+    """(n_rows, D) -> (N, seq_len, D) overlapping windows, as float32."""
+    if array.ndim != 2:
+        raise ValueError(f"expected a 2D array (rows, features), got shape {array.shape}")
+    if stride < 1:
+        raise ValueError("stride must be >= 1")
+    if array.shape[0] < seq_len:
+        raise ValueError(
+            f"Dataset length ({array.shape[0]}) is shorter than window length ({seq_len})."
+        )
+    view = sliding_window_view(array, window_shape=seq_len, axis=0)  # (N, D, T)
+    return np.ascontiguousarray(view[::stride].transpose(0, 2, 1), dtype=np.float32)
+
+
+def window_labels(
+    row_labels: np.ndarray, seq_len: int, stride: int = 1, mode: str = "any"
+) -> np.ndarray:
+    """One label per window: 'any' = fraud if any row is fraud, 'last' = label of the last row."""
+    if mode not in VALID_LABEL_MODES:
+        raise ValueError(f"mode must be one of {VALID_LABEL_MODES}, got {mode!r}")
+    view = sliding_window_view(np.asarray(row_labels), window_shape=seq_len)[::stride]
+    if mode == "any":
+        return view.max(axis=1).astype(int)
+    return view[:, -1].astype(int)
+
+
+@dataclass
+class WindowedSplits:
+    """Train / validation / test windows produced by :func:`split_and_window`."""
+
+    x_train: np.ndarray
+    y_train: np.ndarray
+    x_val: np.ndarray
+    y_val: np.ndarray
+    x_test: np.ndarray
+    y_test: np.ndarray
+    idx_train: np.ndarray  # absolute start-row index of every window (for tracing/tests)
+    idx_val: np.ndarray
+    idx_test: np.ndarray
+    scaler: MinMaxScaler   # fitted on training rows only
+    feature_names: List[str]
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        lines = [f"{'split':<6} {'rows':>9} {'fraud rows':>11} {'windows':>9} {'fraud win.':>11}"]
+        for name in ("train", "val", "test"):
+            m = self.meta[name]
+            lines.append(
+                f"{name:<6} {m['rows']:>9} {m['fraud_rows']:>11} "
+                f"{m['windows']:>9} {m['fraud_windows']:>11}"
+            )
+        lines.append(f"gap={self.meta['gap']} rows between splits, label_mode={self.meta['label_mode']}")
+        return "\n".join(lines)
+
+    def save_scaler(self, path: str) -> None:
+        import joblib  # installed with scikit-learn
+
+        joblib.dump({"scaler": self.scaler, "feature_names": self.feature_names}, path)
+
+
+def split_and_window(
+    features: np.ndarray,
+    labels: np.ndarray,
+    feature_names: List[str],
+    seq_len: int = 24,
+    stride: int = 1,
+    eval_stride: int = 1,
+    gap: Optional[int] = None,
+    val_frac: float = 0.1,
+    test_frac: float = 0.2,
+    label_mode: str = "any",
+    scaler_range: Tuple[float, float] = (0.0, 1.0),
+) -> WindowedSplits:
+    """
+    Chronological train/val/test split with no leakage between splits.
+
+    * Rows are split in time order: [train | gap | val | gap | test]. The gap rows are
+      discarded so that no train row is adjacent to a val/test row.
+    * The MinMax scaler is fitted on the training rows only. Val/test values outside the
+      training range are clipped to the scaler range.
+    * Windows are built inside each split separately, so no window ever spans two splits.
+    * ``features`` must already be in chronological order.
+    """
+    features = np.asarray(features, dtype=np.float64)
+    labels = np.asarray(labels).astype(int)
+    if features.ndim != 2:
+        raise ValueError(f"features must be 2D (rows, features), got shape {features.shape}")
+    if len(features) != len(labels):
+        raise ValueError("features and labels must have the same number of rows")
+    if len(feature_names) != features.shape[1]:
+        raise ValueError("feature_names must match the number of feature columns")
+
+    gap = seq_len if gap is None else int(gap)
+    n = len(features)
+    n_test = int(round(n * test_frac))
+    n_val = int(round(n * val_frac))
+    n_gaps = 2 if n_val > 0 else 1
+    n_train = n - n_val - n_test - n_gaps * gap
+
+    for split_name, size, required in (
+        ("train", n_train, True),
+        ("val", n_val, n_val > 0),
+        ("test", n_test, True),
+    ):
+        if required and size < seq_len:
             raise ValueError(
-                f"Dataset length ({total_steps}) is shorter than window length ({self.seq_len})."
+                f"{split_name} split has {size} rows, fewer than seq_len={seq_len} "
+                f"(n={n}, gap={gap}). Use more rows, smaller fractions or a smaller gap."
             )
 
-        sequences = []
-        for start_idx in range(0, total_steps - self.seq_len + 1, stride):
-            end_idx = start_idx + self.seq_len
-            window = scaled_array[start_idx:end_idx]
-            sequences.append(window)
+    train_rng = (0, n_train)
+    cursor = n_train + gap
+    if n_val > 0:
+        val_rng = (cursor, cursor + n_val)
+        cursor += n_val + gap
+    else:
+        val_rng = (cursor, cursor)
+    test_rng = (cursor, n)
 
-        return np.array(sequences, dtype=np.float32)
+    scaler = MinMaxScaler(feature_range=scaler_range, clip=True)
+    scaler.fit(features[train_rng[0]:train_rng[1]])
 
+    d = features.shape[1]
+    meta: Dict[str, Any] = {"gap": gap, "label_mode": label_mode, "seq_len": seq_len, "n_rows": n}
+
+    def _make(split_name: str, rng: Tuple[int, int], split_stride: int):
+        lo, hi = rng
+        if hi - lo < seq_len:
+            x = np.zeros((0, seq_len, d), dtype=np.float32)
+            y = np.zeros(0, dtype=int)
+            idx = np.zeros(0, dtype=int)
+        else:
+            x = build_windows(scaler.transform(features[lo:hi]), seq_len, split_stride)
+            y = window_labels(labels[lo:hi], seq_len, split_stride, label_mode)
+            idx = lo + np.arange(len(x)) * split_stride
+        meta[split_name] = {
+            "row_range": (lo, hi),
+            "rows": hi - lo,
+            "fraud_rows": int(labels[lo:hi].sum()),
+            "windows": int(len(x)),
+            "fraud_windows": int(y.sum()),
+        }
+        return x, y, idx
+
+    x_tr, y_tr, i_tr = _make("train", train_rng, stride)
+    x_va, y_va, i_va = _make("val", val_rng, eval_stride)
+    x_te, y_te, i_te = _make("test", test_rng, eval_stride)
+
+    if meta["train"]["fraud_rows"] == 0:
+        raise ValueError("the training split contains no fraud rows; cannot train a fraud model")
+    for split_name in ("val", "test"):
+        if meta[split_name]["rows"] > 0 and meta[split_name]["fraud_rows"] == 0:
+            warnings.warn(f"the {split_name} split contains no fraud rows; fraud metrics are undefined")
+
+    return WindowedSplits(
+        x_train=x_tr, y_train=y_tr, x_val=x_va, y_val=y_va, x_test=x_te, y_test=y_te,
+        idx_train=i_tr, idx_val=i_va, idx_test=i_te,
+        scaler=scaler, feature_names=list(feature_names), meta=meta,
+    )
+
+
+def prepare_dataframe(
+    df: pd.DataFrame, cfg: DatasetConfig
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    """
+    Apply a dataset config to a raw DataFrame.
+
+    Order of operations: sort by time (stable) -> keep first ``max_rows`` -> delta_time ->
+    log1p -> one-hot -> drop -> select numeric features. Nothing here learns statistics from
+    the data (scaling happens later, on the training split only).
+
+    Returns ``(features, labels, feature_names)`` with rows in chronological order.
+    """
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+
+    needed = (
+        [cfg.label_col]
+        + ([cfg.time_col] if cfg.time_col else [])
+        + list(cfg.log1p_cols) + list(cfg.one_hot) + list(cfg.drop_cols)
+    )
+    missing = [c for c in needed if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"config {cfg.name!r} refers to columns not in the data: {missing}. "
+            f"Available columns: {list(df.columns)}"
+        )
+
+    label_values = pd.to_numeric(df[cfg.label_col], errors="coerce")
+    if label_values.isna().any():
+        raise ValueError(f"label column {cfg.label_col!r} contains missing or non-numeric values")
+    if not set(np.unique(label_values)) <= {0, 1}:
+        raise ValueError(f"label column {cfg.label_col!r} must be binary 0/1")
+
+    if cfg.time_col:
+        df = df.sort_values(cfg.time_col, kind="stable").reset_index(drop=True)
+    if cfg.max_rows is not None:
+        df = df.iloc[: cfg.max_rows].reset_index(drop=True)
+
+    if cfg.delta_time:
+        df["delta_time"] = np.log1p(df[cfg.time_col].diff().fillna(0.0).clip(lower=0))
+
+    for col in cfg.log1p_cols:
+        df[col] = np.log1p(df[col].clip(lower=0))
+
+    for col, categories in cfg.one_hot.items():
+        observed = set(df[col].astype(str).unique())
+        cats = [str(c) for c in categories] if categories else sorted(observed)
+        unknown = sorted(observed - set(cats))
+        if unknown:
+            raise ValueError(
+                f"column {col!r} has categories {unknown} that are not listed in the config"
+            )
+        for cat in cats:
+            df[f"{col}_{cat}"] = (df[col].astype(str) == cat).astype(float)
+
+    excluded = {cfg.label_col, *cfg.drop_cols, *cfg.one_hot}
+    if cfg.time_col:
+        excluded.add(cfg.time_col)
+    feature_names = [c for c in df.columns if c not in excluded]
+
+    non_numeric = [c for c in feature_names if not pd.api.types.is_numeric_dtype(df[c])]
+    if non_numeric:
+        raise ValueError(
+            f"non-numeric columns {non_numeric} would be silently dropped; "
+            "add them to drop_cols or one_hot in the config"
+        )
+
+    features = df[feature_names].to_numpy(dtype=np.float64)
+    if not np.isfinite(features).all():
+        raise ValueError("features contain NaN or infinite values; clean the data first")
+    labels = df[cfg.label_col].to_numpy().astype(int)
+    return features, labels, feature_names
+
+
+def load_dataset(
+    cfg: DatasetConfig, data_root: str = ".", df: Optional[pd.DataFrame] = None
+) -> WindowedSplits:
+    """Read the CSV named in ``cfg`` (or use ``df``), prepare it and return leakage-safe splits."""
+    if df is None:
+        import os
+
+        df = pd.read_csv(os.path.join(data_root, cfg.path))
+    features, labels, feature_names = prepare_dataframe(df, cfg)
+    return split_and_window(
+        features, labels, feature_names,
+        seq_len=cfg.seq_len, stride=cfg.stride, eval_stride=cfg.eval_stride,
+        gap=cfg.gap, val_frac=cfg.val_frac, test_frac=cfg.test_frac,
+        label_mode=cfg.label_mode,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Legacy single-dataset loader (kept for the existing notebook).
+# WARNING: it fits the scaler on the full dataset and does not split; prefer
+# load_dataset() / split_and_window() for any reported result.
+# ---------------------------------------------------------------------------
 
 def load_and_preprocess_creditcard(
     csv_path: str,
