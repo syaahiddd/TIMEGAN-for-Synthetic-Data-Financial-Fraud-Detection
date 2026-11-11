@@ -318,3 +318,38 @@ def parity_table(
                 relative_gap=float(gap), within_target=bool(abs(gap) <= target) if not np.isnan(gap) else False,
             ))
     return pd.DataFrame(rows)
+
+
+def make_validation_selector(
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    n_synth: int = 10000,
+    fraud_share: float = 0.5,
+    fraud_masks: Optional[np.ndarray] = None,
+    seed: int = 0,
+):
+    """
+    Build a ``select_fn`` for ``TimeGAN.fit``: generate a balanced synthetic set, train a fast
+    classifier on it and return its PR-AUC on the REAL VALIDATION windows (higher is better).
+    The test split is never touched. The validation labels are used to pick a checkpoint, so
+    report this in the write-up; with few validation fraud events the choice is noisy.
+    """
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.metrics import average_precision_score
+
+    y_val = np.asarray(y_val).astype(int)
+    if len(np.unique(y_val)) < 2:
+        raise ValueError("validation windows need both classes for checkpoint selection")
+    feats_val = extract_features(x_val)
+    n_fraud = int(round(n_synth * fraud_share))
+
+    def select(model) -> float:
+        kw = {"fraud_masks": fraud_masks} if fraud_masks is not None else {}
+        x, y = model.generate_balanced(n_synth - n_fraud, n_fraud, seed=seed, **kw)
+        if len(np.unique(y)) < 2:
+            return float("nan")
+        clf = HistGradientBoostingClassifier(max_iter=100, max_depth=4, random_state=seed)
+        clf.fit(extract_features(x), y)
+        return float(average_precision_score(y_val, clf.predict_proba(feats_val)[:, 1]))
+
+    return select

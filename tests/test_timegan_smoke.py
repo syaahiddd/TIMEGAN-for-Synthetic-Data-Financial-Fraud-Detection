@@ -168,3 +168,32 @@ def test_pretraining_stops_on_a_plateau():
     hist = _model().fit(x, y, batch_size=64, pretrain_epochs=40, joint_epochs=1,
                         pretrain_patience=2, pretrain_tol=0.99, verbose_every=100)
     assert len(hist["e_loss"]) < 40                                          # stopped early
+
+
+def test_checkpoint_selection_restores_the_best_epoch():
+    x, y = _data()
+    model = _model()
+    scores = iter([0.1, 0.9, 0.2])          # the middle evaluation is the best one
+    seen = {}
+
+    def select(m):
+        score = next(scores)
+        seen[score] = {k: v.clone() for k, v in m.generator.state_dict().items()}
+        return score
+
+    hist = model.fit(x, y, batch_size=64, pretrain_epochs=1, joint_epochs=3, verbose_every=100,
+                     select_fn=select, select_every=1)
+    assert hist["select_epoch"] == [1.0, 2.0, 3.0] and hist["select_score"] == [0.1, 0.9, 0.2]
+    assert hist["best_epoch"] == [2.0]
+    for k, v in model.generator.state_dict().items():
+        assert torch.equal(v, seen[0.9][k])     # weights of epoch 2 are back in the model
+    assert model.sample(4, condition=1.0).shape == (4, T, D)
+
+
+def test_selection_ignores_nan_scores():
+    x, y = _data()
+    model = _model()
+    scores = iter([float("nan"), 0.3])
+    hist = model.fit(x, y, batch_size=64, pretrain_epochs=1, joint_epochs=2, verbose_every=100,
+                     select_fn=lambda m: next(scores), select_every=1)
+    assert hist["best_epoch"] == [2.0]

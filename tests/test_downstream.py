@@ -165,3 +165,30 @@ def test_parity_is_two_sided_so_a_degenerate_high_score_is_not_parity():
     par = parity_table(pd.DataFrame(rows), reference="REF", target=0.05).set_index(["scenario", "metric"])
     assert par.loc[("HIGH", "recall"), "relative_gap"] < 0          # better than the reference ...
     assert not bool(par.loc[("HIGH", "recall"), "within_target"])  # ... but not "within 5%"
+
+
+def test_validation_selector_scores_a_model_that_carries_signal():
+    from src.downstream import make_validation_selector
+
+    rng = np.random.default_rng(0)
+
+    def make(n, signal):
+        y = (rng.random(n) < 0.5).astype(int)
+        x = rng.random((n, 8, 3)).astype(np.float32)
+        x[y == 1, :, 0] += signal
+        return x, y
+
+    class Fake:
+        def __init__(self, signal):
+            self.signal = signal
+
+        def generate_balanced(self, n_normal, n_fraud, seed=None, fraud_masks=None):
+            x, y = make(n_normal + n_fraud, self.signal)
+            return x, y
+
+    x_val, y_val = make(1500, 0.5)
+    good = make_validation_selector(x_val, y_val, n_synth=1500)(Fake(0.5))
+    bad = make_validation_selector(x_val, y_val, n_synth=1500)(Fake(-0.5))   # signal points the wrong way
+    assert good > 0.9 and bad < 0.6
+    with pytest.raises(ValueError):
+        make_validation_selector(x_val, np.zeros(len(x_val), dtype=int))
