@@ -34,6 +34,7 @@ from src.metrics import (  # noqa: E402
     cross_correlation_distance,
     evaluate_distribution_overlap,
     ks_feature_scores,
+    membership_inference_auc,
 )
 from src.timegan import TimeGAN, get_device, set_seed  # noqa: E402
 
@@ -67,6 +68,8 @@ def parse_args():
                    help="every N joint epochs score the generator (classifier trained on synthetic data, "
                         "PR-AUC on the real VALIDATION windows) and keep the best checkpoint; 0 = off")
     p.add_argument("--select-n", type=int, default=10000, help="synthetic windows used per selection check")
+    p.add_argument("--no-resume", action="store_true",
+                   help="retrain even if checkpoints/timegan.pt already exists in --out")
     p.add_argument("--smoke", action="store_true", help="tiny CPU run to check the pipeline end to end")
     p.add_argument("--load-checkpoint", default=None, help="skip training, load this TimeGAN checkpoint")
     p.add_argument("--save-synthetic", action="store_true", help="also save the synthetic set (.npz)")
@@ -158,9 +161,15 @@ def main():
 
     # ---------------- model ----------------
     ckpt_path = os.path.join(out, "checkpoints", "timegan.pt")
-    if args.load_checkpoint:
-        model = TimeGAN.load(args.load_checkpoint, device=device)
-        print(f"Loaded checkpoint {args.load_checkpoint}")
+    sel_path = os.path.join(out, "checkpoints", "selection.json")
+    resume = (not args.load_checkpoint and not args.no_resume and not args.smoke
+              and os.path.exists(ckpt_path))
+    if args.load_checkpoint or resume:
+        src = args.load_checkpoint or ckpt_path
+        model = TimeGAN.load(src, device=device)
+        print(f"{'Resuming from' if resume else 'Loaded'} checkpoint {src} (training skipped)")
+        if resume and os.path.exists(sel_path):
+            report["checkpoint_selection"] = json.load(open(sel_path))
     else:
         model = TimeGAN(
             feature_dim=n_feat, seq_len=cfg.seq_len, hidden_dim=args.hidden_dim or 4 * n_feat,
@@ -188,6 +197,9 @@ def main():
                 "best_epoch": history.get("best_epoch", [None])[0],
                 "epochs": history["select_epoch"], "scores": history["select_score"],
             }
+        if "checkpoint_selection" in report:
+            with open(sel_path, "w") as fh:
+                json.dump(jsonable(report["checkpoint_selection"]), fh)
         pd.DataFrame({k: pd.Series(v) for k, v in history.items()}).to_csv(os.path.join(out, "history.csv"), index=False)
         plot_history(history, os.path.join(out, "figures", "training_losses.png"))
         model.save(ckpt_path)
@@ -233,8 +245,13 @@ def main():
     tr_fraud = splits.x_train[splits.y_train == 1]
     if len(te_fraud) >= 30 and len(syn_by["fraud"]) >= 30:
         report["privacy"]["fraud_only"] = compute_dcr_metrics(tr_fraud, syn_by["fraud"], te_fraud, seed=args.seed)
+        report["privacy"]["fraud_only"]["membership_inference"] = membership_inference_auc(
+            tr_fraud, te_fraud, syn_by["fraud"], seed=args.seed)
     else:
         print("privacy[fraud_only]: too few real test fraud windows, skipped")
+    report["privacy"]["all"]["membership_inference"] = membership_inference_auc(
+        splits.x_train, splits.x_test, x_syn, seed=args.seed)
+    print("Privacy:", json.dumps(jsonable(report["privacy"]), indent=1))
 
     # ---------------- downstream benchmark ----------------
     bench = DownstreamBenchmark(seeds=tuple(range(args.seeds)), n_bootstrap=20 if args.smoke else 100)

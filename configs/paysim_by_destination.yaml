@@ -25,7 +25,7 @@ seq_len: 8             # 35% of fraud rows sit in accounts with 8+ rows (24+: 8%
 stride: 1
 eval_stride: 1
 gap: null
-val_frac: 0.1
+val_frac: 0.15
 test_frac: 0.2
 label_mode: last        # required with group_col: the label of the scored (last) transaction
 
