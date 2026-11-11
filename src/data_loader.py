@@ -83,13 +83,14 @@ def window_labels(
 
 def _grouped_windows(
     x_rows: np.ndarray, y_rows: np.ndarray, codes: np.ndarray, row_ids: np.ndarray,
-    seq_len: int, stride: int,
+    seq_len: int, stride: int, first_last_id: int = 0,
 ):
     """
     Sliding windows that stay inside one group (for example one account). Rows of a group are
     taken in ``row_ids`` order, so windows follow time. Groups shorter than ``seq_len`` give no
-    window. ``stride`` counts from the first row of each group. Returns the windows
-    (N, seq_len, D), per-row labels (N, seq_len) and the absolute row id where each window starts.
+    window. ``stride`` counts from the first row of each group. Only windows whose LAST row id is
+    >= ``first_last_id`` are kept (the earlier rows of such a window are history). Returns the
+    windows (N, seq_len, D), per-row labels (N, seq_len) and the row id of each window's last row.
     """
     n, d = x_rows.shape
     if n < seq_len:
@@ -103,10 +104,11 @@ def _grouped_windows(
     group_start = np.maximum.accumulate(np.where(first_of_group, np.arange(n), 0))
     pos_in_group = np.arange(n) - group_start
     starts = np.flatnonzero(same_group & (pos_in_group[:m] % stride == 0))
+    starts = starts[ids[starts + seq_len - 1] >= first_last_id]
     x = np.ascontiguousarray(
         sliding_window_view(xs, window_shape=seq_len, axis=0)[starts].transpose(0, 2, 1), dtype=np.float32)
     s = np.ascontiguousarray(sliding_window_view(ys, window_shape=seq_len)[starts], dtype=np.float32)
-    return x, s, ids[starts]
+    return x, s, ids[starts + seq_len - 1]
 
 
 @dataclass
@@ -170,9 +172,13 @@ def split_and_window(
     * Windows are built inside each split separately, so no window ever spans two splits.
     * ``features`` must already be in chronological order.
     * ``groups`` (optional, one value per row, e.g. an account ID): windows are then built
-      inside each group in time order, never across groups. The time split is still by row
-      position, so one account can appear in train and test (as in production) but never in
-      the same window or on both sides of a gap.
+      inside each group in time order, never across groups, and the window label is the label of
+      its LAST row (``label_mode`` must be "last"). A window belongs to the split that holds its
+      last row. Its earlier rows are the account's history and may lie before the split start
+      (in an earlier split or in a gap), exactly as in production, where a transaction is scored
+      with the account's past. A window's label therefore never depends on past fraud rows.
+      ``idx_*`` then hold the row index of each window's last row. The scaler still sees only
+      training rows.
     """
     features = np.asarray(features, dtype=np.float64)
     labels = np.asarray(labels).astype(int)
@@ -211,13 +217,18 @@ def split_and_window(
     test_rng = (cursor, n)
 
     codes = None
+    scaled_all = None
     if groups is not None:
         if len(groups) != n:
             raise ValueError("groups must have one value per row")
+        if label_mode != "last":
+            raise ValueError("with groups the window label must be the last row's label: label_mode='last'")
         codes = pd.factorize(np.asarray(groups))[0]
 
     scaler = MinMaxScaler(feature_range=scaler_range, clip=True)
     scaler.fit(features[train_rng[0]:train_rng[1]])
+    if codes is not None:
+        scaled_all = scaler.transform(features).astype(np.float32)   # clipped to the train range
 
     d = features.shape[1]
     meta: Dict[str, Any] = {"gap": gap, "label_mode": label_mode, "seq_len": seq_len, "n_rows": n,
@@ -237,9 +248,10 @@ def split_and_window(
             s = np.ascontiguousarray(
                 sliding_window_view(labels[lo:hi], window_shape=seq_len)[::split_stride], dtype=np.float32)
         else:
-            x, s, idx = _grouped_windows(scaler.transform(features[lo:hi]), labels[lo:hi], codes[lo:hi],
-                                         np.arange(lo, hi), seq_len, split_stride)
-            y = (s.max(axis=1) if label_mode == "any" else s[:, -1]).astype(int)
+            # rows [0, hi) give the history; only windows whose last row is in [lo, hi) are kept
+            x, s, idx = _grouped_windows(scaled_all[:hi], labels[:hi], codes[:hi], np.arange(hi),
+                                         seq_len, split_stride, first_last_id=lo)
+            y = s[:, -1].astype(int)
         meta[split_name] = {
             "row_range": (lo, hi),
             "rows": hi - lo,

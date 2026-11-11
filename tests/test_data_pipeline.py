@@ -254,6 +254,11 @@ def test_per_row_labels_in_training_windows_match_window_labels():
 
 
 # ---------------------------------------------------------------- grouped windows (per-account sequences)
+# Rules: windows stay inside one group; the label is the LAST row's label; a window belongs to the split
+# that holds its last row; its earlier rows are history and may come from before the split start.
+
+NAMES3 = ["a", "b", "c"]
+
 
 def _grouped_data(n=1500, n_groups=40, seed=0):
     rng = np.random.default_rng(seed)
@@ -261,70 +266,112 @@ def _grouped_data(n=1500, n_groups=40, seed=0):
     feats = rng.random((n, 3))
     feats[:, 0] = groups                       # lets the tests see which group a window came from
     labels = (rng.random(n) < 0.05).astype(int)
-    labels[:5] = 1                             # fraud inside the training part for sure
+    labels[:60] = (rng.random(60) < 0.3).astype(int)    # fraud inside the training part for sure
     return feats, labels, groups
 
 
-def test_grouped_with_one_group_equals_ungrouped():
+def _split(feats, labels, groups, **kw):
+    kw.setdefault("seq_len", 5)
+    kw.setdefault("gap", 5)
+    return split_and_window(feats, labels, NAMES3, groups=groups, label_mode="last", **kw)
+
+
+def test_grouped_needs_label_mode_last_and_matching_length():
+    feats, labels, groups = _grouped_data()
+    with pytest.raises(ValueError):
+        split_and_window(feats, labels, NAMES3, seq_len=5, gap=5, groups=groups, label_mode="any")
+    with pytest.raises(ValueError):
+        _split(feats, labels, groups[:-1])
+    with pytest.raises(ValueError):
+        DatasetConfig(name="t", path="t.csv", label_col="y", group_col="g", label_mode="any")
+
+
+def test_grouped_with_one_group_equals_ungrouped_in_train_and_scores_every_later_row():
     feats, labels, _ = _grouped_data()
-    names = ["a", "b", "c"]
-    plain = split_and_window(feats, labels, names, seq_len=8, gap=8)
-    one = split_and_window(feats, labels, names, seq_len=8, gap=8, groups=np.zeros(len(feats), dtype=int))
-    for attr in ("x_train", "y_train", "x_val", "x_test", "y_test", "idx_train", "idx_test", "s_train"):
-        np.testing.assert_array_equal(getattr(plain, attr), getattr(one, attr), err_msg=attr)
+    one = np.zeros(len(feats), dtype=int)
+    plain = split_and_window(feats, labels, NAMES3, seq_len=8, gap=8, label_mode="last")
+    grp = _split(feats, labels, one, seq_len=8, gap=8)
+    for attr in ("x_train", "y_train", "s_train"):
+        np.testing.assert_array_equal(getattr(plain, attr), getattr(grp, attr), err_msg=attr)
+    # with history, every row of val / test (not only those 7 rows after the boundary) is the last row of a window
+    lo, hi = grp.meta["val"]["row_range"]
+    np.testing.assert_array_equal(grp.idx_val, np.arange(lo, hi))
+    lo, hi = grp.meta["test"]["row_range"]
+    np.testing.assert_array_equal(grp.idx_test, np.arange(lo, hi))
 
 
 def test_grouped_windows_never_mix_groups_and_follow_time():
     feats, labels, groups = _grouped_data()
-    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=5, gap=5, groups=groups)
+    sp = _split(feats, labels, groups)
     assert sp.meta["grouped"] is True
-    raw = feats[:, 0]
     for name, x in (("train", sp.x_train), ("val", sp.x_val), ("test", sp.x_test)):
         assert len(x) > 0, name
-    # un-scale is not needed: the group id column is constant inside a window iff the window is pure
-    for x in (sp.x_train, sp.x_val, sp.x_test):
-        assert np.all(x[:, :, 0].max(axis=1) - x[:, :, 0].min(axis=1) == 0)
-    # rows of a window are consecutive rows OF THAT GROUP in time order
-    lo, hi = sp.meta["train"]["row_range"]
-    for start in sp.idx_train[:50]:
-        g = groups[int(start)]
-        rows = np.flatnonzero(groups[lo:hi] == g) + lo
-        k = int(np.flatnonzero(rows == start)[0])
-        assert len(rows[k:k + 5]) == 5 and np.all(raw[rows[k:k + 5]] == g)
+        assert np.all(x[:, :, 0].max(axis=1) - x[:, :, 0].min(axis=1) == 0), name   # one group per window
+    # a window is the 5 consecutive rows OF ITS GROUP that end at idx (the "last row")
+    scaled = sp.scaler.transform(feats)
+    for idx, x in ((sp.idx_train, sp.x_train), (sp.idx_val, sp.x_val), (sp.idx_test, sp.x_test)):
+        for last, w in list(zip(idx, x))[:40]:
+            rows = np.flatnonzero(groups[: last + 1] == groups[last])
+            assert rows[-1] == last and len(rows) >= 5
+            np.testing.assert_allclose(w, scaled[rows[-5:]], atol=1e-6)    # exactly those rows, in time order
 
 
-def test_grouped_splits_do_not_share_rows():
+def test_grouped_last_rows_stay_inside_their_split_and_the_label_is_the_last_rows():
     feats, labels, groups = _grouped_data()
-    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=5, gap=5, groups=groups)
-    ranges = {k: sp.meta[k]["row_range"] for k in ("train", "val", "test")}
-    for name, idx in (("train", sp.idx_train), ("val", sp.idx_val), ("test", sp.idx_test)):
-        lo, hi = ranges[name]
+    sp = _split(feats, labels, groups)
+    rng = {k: sp.meta[k]["row_range"] for k in ("train", "val", "test")}
+    for name, idx, y in (("train", sp.idx_train, sp.y_train), ("val", sp.idx_val, sp.y_val),
+                         ("test", sp.idx_test, sp.y_test)):
+        lo, hi = rng[name]
         assert idx.min() >= lo and idx.max() < hi, name
-    assert ranges["train"][1] + 5 <= ranges["val"][0] and ranges["val"][1] + 5 <= ranges["test"][0]
+        np.testing.assert_array_equal(y, labels[idx])                     # label = the scored row's label
+    assert rng["train"][1] + 5 <= rng["val"][0] and rng["val"][1] + 5 <= rng["test"][0]
+
+
+def test_grouped_history_may_cross_the_split_boundary_but_never_the_future():
+    feats = np.arange(300, dtype=float).reshape(-1, 1).repeat(2, axis=1)
+    feats[:, 1] = np.arange(300)                           # column 1 = absolute row id
+    groups = np.zeros(300, dtype=int)
+    labels = np.zeros(300, dtype=int)
+    labels[[10, 250]] = 1
+    sp = split_and_window(feats, labels, ["a", "b"], seq_len=5, gap=5, val_frac=0.0, test_frac=0.3,
+                          groups=groups, label_mode="last")
+    t_lo, _ = sp.meta["test"]["row_range"]
+    assert sp.idx_test.min() == t_lo                       # the very first test row is scored ...
+    expected = sp.scaler.transform(feats)[t_lo - 4:t_lo + 1]
+    np.testing.assert_allclose(sp.x_test[0], expected, atol=1e-6)   # ... with 4 rows of history from before the split
+    assert np.all(sp.idx_test <= 299)                      # and no window ever reaches past its own last row
+
+
+def test_grouped_scaler_never_sees_validation_or_test_rows():
+    feats, labels, groups = _grouped_data()
+    feats[1100:, 1] += 100.0                               # late rows far outside the training range
+    sp = _split(feats, labels, groups)
+    assert sp.scaler.data_max_[1] < 2.0
+    assert sp.x_test[:, :, 1].max() <= 1.0 + 1e-6          # clipped to the training range
 
 
 def test_grouped_short_groups_give_no_windows_and_stride_counts_per_group():
     feats = np.arange(60, dtype=float).reshape(-1, 1).repeat(2, axis=1)
     groups = np.array([0] * 30 + [1] * 3 + [2] * 27)        # group 1 is shorter than seq_len
     labels = np.zeros(60, dtype=int)
-    labels[2] = 1
-    sp = split_and_window(feats, labels, ["a", "b"], seq_len=5, gap=5, val_frac=0.0, test_frac=0.3, groups=groups)
+    labels[10] = 1
+    kw = dict(seq_len=5, gap=5, val_frac=0.0, test_frac=0.3, groups=groups, label_mode="last")
+    sp = split_and_window(feats, labels, ["a", "b"], **kw)
     assert not np.isin(sp.idx_train, [30, 31, 32]).any()
-    s2 = split_and_window(feats, labels, ["a", "b"], seq_len=5, stride=3, gap=5, val_frac=0.0,
-                          test_frac=0.3, groups=groups)
-    starts = s2.idx_train
-    assert np.all((starts[starts < 30]) % 3 == 0)            # stride counted from the group's first row
+    s2 = split_and_window(feats, labels, ["a", "b"], stride=3, **kw)
+    starts = s2.idx_train - 4                               # idx is the last row; the window starts 4 rows earlier
+    assert np.all(starts[starts < 30] % 3 == 0)             # stride counted from the group's first row
 
 
 def test_grouped_per_row_flags_match_window_labels():
     feats, labels, groups = _grouped_data()
-    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=5, gap=5, groups=groups)
-    np.testing.assert_array_equal(sp.s_train.max(axis=1).astype(int), sp.y_train)
+    sp = _split(feats, labels, groups)
+    np.testing.assert_array_equal(sp.s_train[:, -1].astype(int), sp.y_train)
 
 
 def test_load_dataset_uses_group_col_from_the_config():
     from src.data_loader import load_dataset
-    from src.config import DatasetConfig
 
     rng = np.random.default_rng(1)
     n = 1200
@@ -332,25 +379,27 @@ def test_load_dataset_uses_group_col_from_the_config():
         "t": np.sort(rng.integers(0, 400, n)), "acct": rng.integers(0, 20, n).astype(str),
         "x1": rng.random(n), "x2": rng.random(n), "y": (rng.random(n) < 0.05).astype(int),
     })
-    df.loc[:4, "y"] = 1
+    df.loc[:30, "y"] = (rng.random(31) < 0.3).astype(int)
     cfg = DatasetConfig(name="toy", path="x.csv", label_col="y", time_col="t", group_col="acct",
-                        drop_cols=["acct"], seq_len=4, val_frac=0.1, test_frac=0.2)
+                        drop_cols=["acct"], seq_len=4, val_frac=0.1, test_frac=0.2, label_mode="last")
     sp = load_dataset(cfg, df=df)
     assert sp.meta["grouped"] is True and sp.feature_names == ["x1", "x2"]
+    assert len(sp.x_val) > 0 and len(sp.x_test) > 0
     with pytest.raises(ValueError):
         load_dataset(DatasetConfig(name="toy", path="x.csv", label_col="y", time_col="t",
-                                   group_col="missing", seq_len=4), df=df)
+                                   group_col="missing", seq_len=4, label_mode="last"), df=df)
 
 
 def test_paysim_by_destination_config_end_to_end():
     cfg = load_config(os.path.join(ROOT, "configs", "paysim_by_destination.yaml"))
-    assert cfg.group_col == "nameDest" and "nameDest" in cfg.drop_cols
+    assert cfg.group_col == "nameDest" and "nameDest" in cfg.drop_cols and cfg.label_mode == "last"
     df = _paysim_like(6000)
     df["nameDest"] = [f"C{i}" for i in np.random.default_rng(3).integers(0, 150, len(df))]   # accounts repeat
-    df.loc[:9, "isFraud"] = 1
+    df.loc[:30, "isFraud"] = (np.random.default_rng(4).random(31) < 0.3).astype(int)
     splits = load_dataset(cfg, df=df)
     assert splits.x_train.shape[1] == cfg.seq_len and splits.meta["grouped"] is True
     assert "nameDest" not in splits.feature_names and int(splits.y_train.sum()) > 0
+    assert len(splits.x_val) > 0 and len(splits.x_test) > 0       # history makes eval windows plentiful
 
 
 def test_delta_time_is_measured_per_group_when_group_col_is_set():
@@ -359,7 +408,7 @@ def test_delta_time_is_measured_per_group_when_group_col_is_set():
         "x": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "y": [0, 0, 1, 0, 0, 1],
     })
     base = dict(name="t", path="t.csv", label_col="y", time_col="t", delta_time=True, drop_cols=["acct"])
-    f_grp, _, names = prepare_dataframe(df, DatasetConfig(group_col="acct", **base))
+    f_grp, _, names = prepare_dataframe(df, DatasetConfig(group_col="acct", label_mode="last", **base))
     f_all, _, _ = prepare_dataframe(df, DatasetConfig(**base))
     j = names.index("delta_time")
     np.testing.assert_allclose(f_grp[:, j], np.log1p([0, 0, 3, 5, 5, 3]))     # to the same account's previous row

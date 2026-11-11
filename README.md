@@ -21,6 +21,10 @@ synthetic data** works on real data (TSTR) compared with one trained on real dat
 
 * **Chronological split with a gap**: `[train | gap | validation | gap | test]`; the gap rows are
   discarded. Windows are built inside each split, so none spans two splits.
+* **Account-level windows** (`group_col` in the config, used for PaySim by destination account): a
+  window is an account's last `seq_len` transactions, its label is the label of the last one, and it
+  belongs to the split holding that last transaction. Earlier rows are history (as in production), so
+  a window's label never depends on past fraud rows. Needs `label_mode: last`.
 * **The scaler is fitted on training rows only**; validation/test values are clipped to its range.
 * **Class-conditional generation**: a fraud flag for every row of the window (`--cond step`, the
   default) or one label per window (`--cond window`) is fed to the embedder, generator and
@@ -41,7 +45,7 @@ synthetic data** works on real data (TSTR) compared with one trained on real dat
 ## Layout
 
 ```
-configs/            one YAML per dataset (creditcard.yaml, paysim.yaml)
+configs/            one YAML per dataset (creditcard, paysim, paysim_by_destination)
 src/config.py       validated dataset config
 src/data_loader.py  feature preparation, leakage-safe split_and_window
 src/timegan.py      conditional TimeGAN (training, sampling, save/load)
