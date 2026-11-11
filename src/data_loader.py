@@ -4,6 +4,7 @@ Handles MinMax feature scaling, rolling-window tensor construction,
 synthetic-to-original scale inversions, and dynamic financial fraud dataset ingestion.
 """
 
+import dataclasses
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -309,7 +310,10 @@ def prepare_dataframe(
         df = df.iloc[: cfg.max_rows].reset_index(drop=True)
 
     if cfg.delta_time:
-        df["delta_time"] = np.log1p(df[cfg.time_col].diff().fillna(0.0).clip(lower=0))
+        # with groups (accounts) the gap is measured to the same account's previous row
+        diff = (df.groupby(cfg.group_col, sort=False)[cfg.time_col].diff() if cfg.group_col
+                else df[cfg.time_col].diff())
+        df["delta_time"] = np.log1p(diff.fillna(0.0).clip(lower=0))
 
     for col in cfg.log1p_cols:
         df[col] = np.log1p(df[col].clip(lower=0))
@@ -355,7 +359,15 @@ def load_dataset(
     if df is None:
         import os
 
-        df = pd.read_csv(os.path.join(data_root, cfg.path))
+        path = os.path.join(data_root, cfg.path)
+        header = [str(c).strip() for c in pd.read_csv(path, nrows=0).columns]
+        absent = [c for c in cfg.drop_cols if c not in header]
+        if absent:
+            raise ValueError(f"config {cfg.name!r}: drop_cols {absent} are not in the CSV columns {header}")
+        # never load columns that are dropped anyway (e.g. 6M unique sender IDs); keep the group column
+        skip = {c for c in cfg.drop_cols if c != cfg.group_col}
+        df = pd.read_csv(path, usecols=lambda c: str(c).strip() not in skip)
+        cfg = dataclasses.replace(cfg, drop_cols=[c for c in cfg.drop_cols if c not in skip])
     if cfg.group_col:
         features, labels, feature_names, groups = prepare_dataframe(df, cfg, return_groups=True)
     else:

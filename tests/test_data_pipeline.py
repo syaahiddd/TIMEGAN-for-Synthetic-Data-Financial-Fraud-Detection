@@ -351,3 +351,16 @@ def test_paysim_by_destination_config_end_to_end():
     splits = load_dataset(cfg, df=df)
     assert splits.x_train.shape[1] == cfg.seq_len and splits.meta["grouped"] is True
     assert "nameDest" not in splits.feature_names and int(splits.y_train.sum()) > 0
+
+
+def test_delta_time_is_measured_per_group_when_group_col_is_set():
+    df = pd.DataFrame({
+        "t": [1, 1, 4, 6, 9, 9], "acct": ["a", "b", "a", "b", "a", "b"],
+        "x": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "y": [0, 0, 1, 0, 0, 1],
+    })
+    base = dict(name="t", path="t.csv", label_col="y", time_col="t", delta_time=True, drop_cols=["acct"])
+    f_grp, _, names = prepare_dataframe(df, DatasetConfig(group_col="acct", **base))
+    f_all, _, _ = prepare_dataframe(df, DatasetConfig(**base))
+    j = names.index("delta_time")
+    np.testing.assert_allclose(f_grp[:, j], np.log1p([0, 0, 3, 5, 5, 3]))     # to the same account's previous row
+    np.testing.assert_allclose(f_all[:, j], np.log1p([0, 0, 3, 2, 3, 0]))     # global previous row

@@ -124,7 +124,8 @@ def main():
     args = parse_args()
     cfg = load_config(args.config if os.path.isabs(args.config) else os.path.join(os.getcwd(), args.config))
     if args.smoke:
-        cfg = dataclasses.replace(cfg, max_rows=min(cfg.max_rows or 30000, 30000))
+        if not cfg.group_col:       # with account groups a short slice has no long sequences: keep all rows
+            cfg = dataclasses.replace(cfg, max_rows=min(cfg.max_rows or 30000, 30000))
         args.pretrain_epochs, args.joint_epochs = 1, 2
         args.max_train_windows, args.n_synth, args.seeds = 3000, 1000, 2
         args.hidden_dim = args.hidden_dim or 16

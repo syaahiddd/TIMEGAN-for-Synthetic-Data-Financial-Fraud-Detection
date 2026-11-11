@@ -19,9 +19,9 @@ log1p_cols:
 one_hot:
   type: [CASH_IN, CASH_OUT, DEBIT, PAYMENT, TRANSFER]
 group_col: nameDest     # windows stay inside one receiving account, in time order
-max_rows: 1000000       # first 1M rows (about the first 130 hourly steps)
+# max_rows left unset on purpose: account sequences need ALL rows (the first 1M rows hold few long accounts)
 
-seq_len: 8             # most accounts have few rows; check coverage with scripts/profile_dataset.py
+seq_len: 8             # 35% of fraud rows sit in accounts with 8+ rows (24+: 8%, 12+: 25%, 5+: 47%)
 stride: 1
 eval_stride: 1
 gap: null
@@ -30,9 +30,10 @@ test_frac: 0.2
 label_mode: any
 
 notes: >
-  Account-level sequences: the transactions RECEIVED by one nameDest account, in time order. Only
-  about 1% of destination accounts have 24+ rows (they hold 673 of the 8,213 fraud rows), so a
-  shorter seq_len is used; check the fraud coverage with scripts/profile_dataset.py before
-  trusting the result. The time split is by row position, so one account can appear in train
-  and test (as in production) but never in the same window. Merchant accounts (M...) only receive
-  PAYMENT rows, which are never fraud.
+  Account-level sequences: the transactions RECEIVED by one nameDest account, in time order.
+  Profile of the full file: seq_len 8 covers 35% of the 8,213 fraud rows (1.7M possible windows);
+  24 would cover only 8%. nameOrig never repeats (max 3 rows), so sender sequences are impossible.
+  delta_time is measured to the same account's previous transaction. The time split is by row
+  position, so one account can appear in train and test (as in production) but never in the
+  same window. Merchant accounts (M...) only receive PAYMENT rows, which are never fraud.
+  Needs the whole file in memory (about 6 GB with pandas); the smoke run keeps all rows too.
