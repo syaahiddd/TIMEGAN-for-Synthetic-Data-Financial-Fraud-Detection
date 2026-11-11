@@ -80,6 +80,34 @@ def window_labels(
     return view[:, -1].astype(int)
 
 
+def _grouped_windows(
+    x_rows: np.ndarray, y_rows: np.ndarray, codes: np.ndarray, row_ids: np.ndarray,
+    seq_len: int, stride: int,
+):
+    """
+    Sliding windows that stay inside one group (for example one account). Rows of a group are
+    taken in ``row_ids`` order, so windows follow time. Groups shorter than ``seq_len`` give no
+    window. ``stride`` counts from the first row of each group. Returns the windows
+    (N, seq_len, D), per-row labels (N, seq_len) and the absolute row id where each window starts.
+    """
+    n, d = x_rows.shape
+    if n < seq_len:
+        return (np.zeros((0, seq_len, d), dtype=np.float32), np.zeros((0, seq_len), dtype=np.float32),
+                np.zeros(0, dtype=int))
+    order = np.lexsort((row_ids, codes))              # group first, then time order inside a group
+    xs, ys, gs, ids = x_rows[order], y_rows[order], codes[order], row_ids[order]
+    m = n - seq_len + 1
+    same_group = gs[:m] == gs[seq_len - 1:]           # sorted by group: equal ends => all equal
+    first_of_group = np.r_[True, gs[1:] != gs[:-1]]
+    group_start = np.maximum.accumulate(np.where(first_of_group, np.arange(n), 0))
+    pos_in_group = np.arange(n) - group_start
+    starts = np.flatnonzero(same_group & (pos_in_group[:m] % stride == 0))
+    x = np.ascontiguousarray(
+        sliding_window_view(xs, window_shape=seq_len, axis=0)[starts].transpose(0, 2, 1), dtype=np.float32)
+    s = np.ascontiguousarray(sliding_window_view(ys, window_shape=seq_len)[starts], dtype=np.float32)
+    return x, s, ids[starts]
+
+
 @dataclass
 class WindowedSplits:
     """Train / validation / test windows produced by :func:`split_and_window`."""
@@ -129,6 +157,7 @@ def split_and_window(
     test_frac: float = 0.2,
     label_mode: str = "any",
     scaler_range: Tuple[float, float] = (0.0, 1.0),
+    groups: Optional[np.ndarray] = None,
 ) -> WindowedSplits:
     """
     Chronological train/val/test split with no leakage between splits.
@@ -139,6 +168,10 @@ def split_and_window(
       training range are clipped to the scaler range.
     * Windows are built inside each split separately, so no window ever spans two splits.
     * ``features`` must already be in chronological order.
+    * ``groups`` (optional, one value per row, e.g. an account ID): windows are then built
+      inside each group in time order, never across groups. The time split is still by row
+      position, so one account can appear in train and test (as in production) but never in
+      the same window or on both sides of a gap.
     """
     features = np.asarray(features, dtype=np.float64)
     labels = np.asarray(labels).astype(int)
@@ -176,11 +209,18 @@ def split_and_window(
         val_rng = (cursor, cursor)
     test_rng = (cursor, n)
 
+    codes = None
+    if groups is not None:
+        if len(groups) != n:
+            raise ValueError("groups must have one value per row")
+        codes = pd.factorize(np.asarray(groups))[0]
+
     scaler = MinMaxScaler(feature_range=scaler_range, clip=True)
     scaler.fit(features[train_rng[0]:train_rng[1]])
 
     d = features.shape[1]
-    meta: Dict[str, Any] = {"gap": gap, "label_mode": label_mode, "seq_len": seq_len, "n_rows": n}
+    meta: Dict[str, Any] = {"gap": gap, "label_mode": label_mode, "seq_len": seq_len, "n_rows": n,
+                            "grouped": groups is not None}
 
     def _make(split_name: str, rng: Tuple[int, int], split_stride: int):
         lo, hi = rng
@@ -188,10 +228,17 @@ def split_and_window(
             x = np.zeros((0, seq_len, d), dtype=np.float32)
             y = np.zeros(0, dtype=int)
             idx = np.zeros(0, dtype=int)
-        else:
+            s = np.zeros((0, seq_len), dtype=np.float32)
+        elif codes is None:
             x = build_windows(scaler.transform(features[lo:hi]), seq_len, split_stride)
             y = window_labels(labels[lo:hi], seq_len, split_stride, label_mode)
             idx = lo + np.arange(len(x)) * split_stride
+            s = np.ascontiguousarray(
+                sliding_window_view(labels[lo:hi], window_shape=seq_len)[::split_stride], dtype=np.float32)
+        else:
+            x, s, idx = _grouped_windows(scaler.transform(features[lo:hi]), labels[lo:hi], codes[lo:hi],
+                                         np.arange(lo, hi), seq_len, split_stride)
+            y = (s.max(axis=1) if label_mode == "any" else s[:, -1]).astype(int)
         meta[split_name] = {
             "row_range": (lo, hi),
             "rows": hi - lo,
@@ -199,18 +246,17 @@ def split_and_window(
             "windows": int(len(x)),
             "fraud_windows": int(y.sum()),
         }
-        return x, y, idx
+        return x, y, idx, s
 
-    x_tr, y_tr, i_tr = _make("train", train_rng, stride)
-    s_tr = np.ascontiguousarray(
-        sliding_window_view(labels[train_rng[0]:train_rng[1]], window_shape=seq_len)[::stride],
-        dtype=np.float32,
-    )
-    x_va, y_va, i_va = _make("val", val_rng, eval_stride)
-    x_te, y_te, i_te = _make("test", test_rng, eval_stride)
+    x_tr, y_tr, i_tr, s_tr = _make("train", train_rng, stride)
+    x_va, y_va, i_va, _ = _make("val", val_rng, eval_stride)
+    x_te, y_te, i_te, _ = _make("test", test_rng, eval_stride)
 
     if meta["train"]["fraud_rows"] == 0:
         raise ValueError("the training split contains no fraud rows; cannot train a fraud model")
+    if len(x_tr) == 0 or int(y_tr.sum()) == 0:
+        raise ValueError("the training split has no fraud windows (with groups: too few fraud rows sit in "
+                         "groups of at least seq_len rows); lower seq_len or use another grouping")
     for split_name in ("val", "test"):
         if meta[split_name]["rows"] > 0 and meta[split_name]["fraud_rows"] == 0:
             warnings.warn(f"the {split_name} split contains no fraud rows; fraud metrics are undefined")
@@ -223,8 +269,8 @@ def split_and_window(
 
 
 def prepare_dataframe(
-    df: pd.DataFrame, cfg: DatasetConfig
-) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    df: pd.DataFrame, cfg: DatasetConfig, return_groups: bool = False
+):
     """
     Apply a dataset config to a raw DataFrame.
 
@@ -232,7 +278,8 @@ def prepare_dataframe(
     log1p -> one-hot -> drop -> select numeric features. Nothing here learns statistics from
     the data (scaling happens later, on the training split only).
 
-    Returns ``(features, labels, feature_names)`` with rows in chronological order.
+    Returns ``(features, labels, feature_names)`` with rows in chronological order, plus the
+    group value of every row (4th element) when ``return_groups`` is True.
     """
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -241,6 +288,7 @@ def prepare_dataframe(
         [cfg.label_col]
         + ([cfg.time_col] if cfg.time_col else [])
         + list(cfg.log1p_cols) + list(cfg.one_hot) + list(cfg.drop_cols)
+        + ([cfg.group_col] if cfg.group_col else [])
     )
     missing = [c for c in needed if c not in df.columns]
     if missing:
@@ -293,6 +341,10 @@ def prepare_dataframe(
     if not np.isfinite(features).all():
         raise ValueError("features contain NaN or infinite values; clean the data first")
     labels = df[cfg.label_col].to_numpy().astype(int)
+    if return_groups:
+        if not cfg.group_col:
+            raise ValueError("return_groups=True needs group_col in the config")
+        return features, labels, feature_names, df[cfg.group_col].to_numpy()
     return features, labels, feature_names
 
 
@@ -304,9 +356,12 @@ def load_dataset(
         import os
 
         df = pd.read_csv(os.path.join(data_root, cfg.path))
-    features, labels, feature_names = prepare_dataframe(df, cfg)
+    if cfg.group_col:
+        features, labels, feature_names, groups = prepare_dataframe(df, cfg, return_groups=True)
+    else:
+        (features, labels, feature_names), groups = prepare_dataframe(df, cfg), None
     return split_and_window(
-        features, labels, feature_names,
+        features, labels, feature_names, groups=groups,
         seq_len=cfg.seq_len, stride=cfg.stride, eval_stride=cfg.eval_stride,
         gap=cfg.gap, val_frac=cfg.val_frac, test_frac=cfg.test_frac,
         label_mode=cfg.label_mode,

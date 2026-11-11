@@ -23,6 +23,8 @@ class DatasetConfig:
     path: str                       # CSV path, relative to the project root
     label_col: str                  # binary fraud label (0/1)
     time_col: Optional[str] = None  # sort key; None keeps file order
+    group_col: Optional[str] = None  # build windows inside each group (e.g. an account ID), in time order;
+                                     # also list it in drop_cols if it is not numeric
 
     # --- feature engineering ----------------------------------------------
     delta_time: bool = False        # add log1p(diff(time_col)) as a feature

@@ -29,8 +29,10 @@ test_frac: 0.2
 label_mode: any
 
 notes: >
-  Open decisions before the first real run: (1) whether nameOrig repeats often
-  enough to window per customer, otherwise window consecutive rows or aggregate
-  per step; (2) the max_rows subset; (3) the balance columns are partly
-  deterministic given amount, which can make the real-data baseline unusually
-  high, so report it as a dataset property.
+  Market-level windows: 24 consecutive transactions in time order (same design as the Credit Card
+  config, so the two datasets are comparable). The profile of the real file showed that nameOrig
+  almost never repeats (max 3 rows per ID, 6.35M distinct IDs), so per-customer sequences are
+  impossible. Within one hourly step the file order is arbitrary, so "consecutive" is only
+  meaningful across steps. For account-level sequences see paysim_by_destination.yaml.
+  The balance columns are partly deterministic given amount, which can make the real-data
+  baseline unusually high; report it as a dataset property. PaySim is simulated, not real bank data.

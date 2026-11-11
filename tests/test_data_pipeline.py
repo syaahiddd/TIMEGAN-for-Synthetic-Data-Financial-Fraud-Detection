@@ -128,7 +128,7 @@ def test_train_without_fraud_raises():
 
 # --- config ------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", ["creditcard", "paysim"])
+@pytest.mark.parametrize("name", ["creditcard", "paysim", "paysim_by_destination"])
 def test_shipped_configs_load_and_validate(name):
     cfg = load_config(os.path.join(ROOT, "configs", f"{name}.yaml"))
     assert cfg.name == name
@@ -251,3 +251,103 @@ def test_per_row_labels_in_training_windows_match_window_labels():
     np.testing.assert_array_equal(sp.s_train.max(axis=1).astype(int), sp.y_train)
     lo, hi = sp.meta["train"]["row_range"]
     assert int(sp.s_train[0].sum()) == int(labels[lo:lo + 10].sum())
+
+
+# ---------------------------------------------------------------- grouped windows (per-account sequences)
+
+def _grouped_data(n=1500, n_groups=40, seed=0):
+    rng = np.random.default_rng(seed)
+    groups = rng.integers(0, n_groups, size=n)
+    feats = rng.random((n, 3))
+    feats[:, 0] = groups                       # lets the tests see which group a window came from
+    labels = (rng.random(n) < 0.05).astype(int)
+    labels[:5] = 1                             # fraud inside the training part for sure
+    return feats, labels, groups
+
+
+def test_grouped_with_one_group_equals_ungrouped():
+    feats, labels, _ = _grouped_data()
+    names = ["a", "b", "c"]
+    plain = split_and_window(feats, labels, names, seq_len=8, gap=8)
+    one = split_and_window(feats, labels, names, seq_len=8, gap=8, groups=np.zeros(len(feats), dtype=int))
+    for attr in ("x_train", "y_train", "x_val", "x_test", "y_test", "idx_train", "idx_test", "s_train"):
+        np.testing.assert_array_equal(getattr(plain, attr), getattr(one, attr), err_msg=attr)
+
+
+def test_grouped_windows_never_mix_groups_and_follow_time():
+    feats, labels, groups = _grouped_data()
+    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=5, gap=5, groups=groups)
+    assert sp.meta["grouped"] is True
+    raw = feats[:, 0]
+    for name, x in (("train", sp.x_train), ("val", sp.x_val), ("test", sp.x_test)):
+        assert len(x) > 0, name
+    # un-scale is not needed: the group id column is constant inside a window iff the window is pure
+    for x in (sp.x_train, sp.x_val, sp.x_test):
+        assert np.all(x[:, :, 0].max(axis=1) - x[:, :, 0].min(axis=1) == 0)
+    # rows of a window are consecutive rows OF THAT GROUP in time order
+    lo, hi = sp.meta["train"]["row_range"]
+    for start in sp.idx_train[:50]:
+        g = groups[int(start)]
+        rows = np.flatnonzero(groups[lo:hi] == g) + lo
+        k = int(np.flatnonzero(rows == start)[0])
+        assert len(rows[k:k + 5]) == 5 and np.all(raw[rows[k:k + 5]] == g)
+
+
+def test_grouped_splits_do_not_share_rows():
+    feats, labels, groups = _grouped_data()
+    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=5, gap=5, groups=groups)
+    ranges = {k: sp.meta[k]["row_range"] for k in ("train", "val", "test")}
+    for name, idx in (("train", sp.idx_train), ("val", sp.idx_val), ("test", sp.idx_test)):
+        lo, hi = ranges[name]
+        assert idx.min() >= lo and idx.max() < hi, name
+    assert ranges["train"][1] + 5 <= ranges["val"][0] and ranges["val"][1] + 5 <= ranges["test"][0]
+
+
+def test_grouped_short_groups_give_no_windows_and_stride_counts_per_group():
+    feats = np.arange(60, dtype=float).reshape(-1, 1).repeat(2, axis=1)
+    groups = np.array([0] * 30 + [1] * 3 + [2] * 27)        # group 1 is shorter than seq_len
+    labels = np.zeros(60, dtype=int)
+    labels[2] = 1
+    sp = split_and_window(feats, labels, ["a", "b"], seq_len=5, gap=5, val_frac=0.0, test_frac=0.3, groups=groups)
+    assert not np.isin(sp.idx_train, [30, 31, 32]).any()
+    s2 = split_and_window(feats, labels, ["a", "b"], seq_len=5, stride=3, gap=5, val_frac=0.0,
+                          test_frac=0.3, groups=groups)
+    starts = s2.idx_train
+    assert np.all((starts[starts < 30]) % 3 == 0)            # stride counted from the group's first row
+
+
+def test_grouped_per_row_flags_match_window_labels():
+    feats, labels, groups = _grouped_data()
+    sp = split_and_window(feats, labels, ["a", "b", "c"], seq_len=5, gap=5, groups=groups)
+    np.testing.assert_array_equal(sp.s_train.max(axis=1).astype(int), sp.y_train)
+
+
+def test_load_dataset_uses_group_col_from_the_config():
+    from src.data_loader import load_dataset
+    from src.config import DatasetConfig
+
+    rng = np.random.default_rng(1)
+    n = 1200
+    df = pd.DataFrame({
+        "t": np.sort(rng.integers(0, 400, n)), "acct": rng.integers(0, 20, n).astype(str),
+        "x1": rng.random(n), "x2": rng.random(n), "y": (rng.random(n) < 0.05).astype(int),
+    })
+    df.loc[:4, "y"] = 1
+    cfg = DatasetConfig(name="toy", path="x.csv", label_col="y", time_col="t", group_col="acct",
+                        drop_cols=["acct"], seq_len=4, val_frac=0.1, test_frac=0.2)
+    sp = load_dataset(cfg, df=df)
+    assert sp.meta["grouped"] is True and sp.feature_names == ["x1", "x2"]
+    with pytest.raises(ValueError):
+        load_dataset(DatasetConfig(name="toy", path="x.csv", label_col="y", time_col="t",
+                                   group_col="missing", seq_len=4), df=df)
+
+
+def test_paysim_by_destination_config_end_to_end():
+    cfg = load_config(os.path.join(ROOT, "configs", "paysim_by_destination.yaml"))
+    assert cfg.group_col == "nameDest" and "nameDest" in cfg.drop_cols
+    df = _paysim_like(6000)
+    df["nameDest"] = [f"C{i}" for i in np.random.default_rng(3).integers(0, 150, len(df))]   # accounts repeat
+    df.loc[:9, "isFraud"] = 1
+    splits = load_dataset(cfg, df=df)
+    assert splits.x_train.shape[1] == cfg.seq_len and splits.meta["grouped"] is True
+    assert "nameDest" not in splits.feature_names and int(splits.y_train.sum()) > 0

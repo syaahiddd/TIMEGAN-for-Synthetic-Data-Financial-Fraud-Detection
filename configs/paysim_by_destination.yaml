@@ -1,0 +1,38 @@
+# PaySim mobile-money simulation. ~6.3M rows, ~0.13% fraud (only in TRANSFER / CASH_OUT).
+# NOTE: written from the public dataset description and NOT yet run against the real file.
+# Check the CSV filename and columns, then run the config tests before training.
+name: paysim_by_destination
+path: data/raw/PS_20174392719_1491204439457_log.csv
+label_col: isFraud
+time_col: step          # hourly step (1..743); many rows share a step, ties keep file order
+delta_time: true
+drop_cols:
+  - nameOrig            # identifiers: never feed these to the model
+  - nameDest
+  - isFlaggedFraud      # rule-based flag, label-adjacent
+log1p_cols:
+  - amount
+  - oldbalanceOrg
+  - newbalanceOrig
+  - oldbalanceDest
+  - newbalanceDest
+one_hot:
+  type: [CASH_IN, CASH_OUT, DEBIT, PAYMENT, TRANSFER]
+group_col: nameDest     # windows stay inside one receiving account, in time order
+max_rows: 1000000       # first 1M rows (about the first 130 hourly steps)
+
+seq_len: 8             # most accounts have few rows; check coverage with scripts/profile_dataset.py
+stride: 1
+eval_stride: 1
+gap: null
+val_frac: 0.1
+test_frac: 0.2
+label_mode: any
+
+notes: >
+  Account-level sequences: the transactions RECEIVED by one nameDest account, in time order. Only
+  about 1% of destination accounts have 24+ rows (they hold 673 of the 8,213 fraud rows), so a
+  shorter seq_len is used; check the fraud coverage with scripts/profile_dataset.py before
+  trusting the result. The time split is by row position, so one account can appear in train
+  and test (as in production) but never in the same window. Merchant accounts (M...) only receive
+  PAYMENT rows, which are never fraud.

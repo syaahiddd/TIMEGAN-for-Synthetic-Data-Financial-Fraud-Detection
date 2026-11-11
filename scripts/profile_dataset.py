@@ -43,13 +43,14 @@ def main():
         fraud_ids = df.loc[y == 1, c].nunique()
         print(f"\nID column '{c}': {len(counts):,} distinct values")
         print(f"  rows per ID: median {counts.median():.0f}, mean {counts.mean():.2f}, max {counts.max():,}")
-        for k in (2, 5, a.seq_len):
+        fr = df.loc[y == 1, c].map(counts)
+        for k in sorted({2, 5, 8, 12, a.seq_len}):
             n_ids = int((counts >= k).sum())
             print(f"  IDs with >= {k:>2} rows: {n_ids:,} ({n_ids / len(counts):.2%} of IDs, "
-                  f"{counts[counts >= k].sum() / len(df):.2%} of rows)")
+                  f"{counts[counts >= k].sum() / len(df):.2%} of rows); "
+                  f"fraud rows covered: {int((fr >= k).sum()):,} of {len(fr):,} ({(fr >= k).mean():.1%}); "
+                  f"possible stride-1 windows: {int((counts[counts >= k] - k + 1).sum()):,}")
         print(f"  distinct IDs among fraud rows: {fraud_ids:,}")
-        fr = df.loc[y == 1, c].map(counts)
-        print(f"  fraud rows whose ID has >= {a.seq_len} rows: {(fr >= a.seq_len).sum():,} of {len(fr):,}")
 
 
 if __name__ == "__main__":
