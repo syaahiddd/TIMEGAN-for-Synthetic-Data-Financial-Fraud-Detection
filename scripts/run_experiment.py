@@ -25,7 +25,7 @@ import pandas as pd  # noqa: E402
 
 from src.config import load_config  # noqa: E402
 from src.data_loader import load_dataset  # noqa: E402
-from src.downstream import DownstreamBenchmark, parity_table, summary_table  # noqa: E402
+from src.downstream import DownstreamBenchmark, make_validation_selector, parity_table, summary_table  # noqa: E402
 from src.metrics import (  # noqa: E402
     acf_distance,
     class_separability,
@@ -63,6 +63,10 @@ def parse_args():
     p.add_argument("--seeds", type=int, default=5, help="classifier seeds for the benchmark")
     p.add_argument("--seed", type=int, default=42, help="seed for the TimeGAN and sampling")
     p.add_argument("--no-disc-score", action="store_true", help="skip the post-hoc discriminative score")
+    p.add_argument("--select-every", type=int, default=10,
+                   help="every N joint epochs score the generator (classifier trained on synthetic data, "
+                        "PR-AUC on the real VALIDATION windows) and keep the best checkpoint; 0 = off")
+    p.add_argument("--select-n", type=int, default=10000, help="synthetic windows used per selection check")
     p.add_argument("--smoke", action="store_true", help="tiny CPU run to check the pipeline end to end")
     p.add_argument("--load-checkpoint", default=None, help="skip training, load this TimeGAN checkpoint")
     p.add_argument("--save-synthetic", action="store_true", help="also save the synthetic set (.npz)")
@@ -161,12 +165,28 @@ def main():
             feature_dim=n_feat, seq_len=cfg.seq_len, hidden_dim=args.hidden_dim or 4 * n_feat,
             cond_dim=1, step_cond=args.cond == "step", seed=args.seed, device=device,
         )
+        select_fn = None
+        if args.select_every > 0:
+            if len(np.unique(splits.y_val)) < 2:
+                print("WARNING: validation windows have one class only; checkpoint selection is off")
+            else:
+                select_fn = make_validation_selector(
+                    splits.x_val, splits.y_val, n_synth=args.select_n, fraud_share=args.fraud_share,
+                    fraud_masks=s_train[y_train == 1] if args.cond == "step" else None, seed=args.seed,
+                )
         history = model.fit(
             x_train, s_train if args.cond == "step" else y_train, batch_size=args.batch_size,
             pretrain_epochs=args.pretrain_epochs, joint_epochs=args.joint_epochs,
             fraud_oversample=args.fraud_oversample or None,
             pretrain_patience=args.pretrain_patience, pretrain_tol=args.pretrain_tol,
+            select_fn=select_fn, select_every=max(args.select_every, 1),
         )
+        if history.get("select_score"):
+            report["checkpoint_selection"] = {
+                "metric": "PR-AUC on real validation windows (classifier trained on synthetic data)",
+                "best_epoch": history.get("best_epoch", [None])[0],
+                "epochs": history["select_epoch"], "scores": history["select_score"],
+            }
         pd.DataFrame({k: pd.Series(v) for k, v in history.items()}).to_csv(os.path.join(out, "history.csv"), index=False)
         plot_history(history, os.path.join(out, "figures", "training_losses.png"))
         model.save(ckpt_path)

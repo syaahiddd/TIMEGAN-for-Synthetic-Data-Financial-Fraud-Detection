@@ -23,7 +23,7 @@ learning anything useful; check the logged D(real)/D(fake) probabilities.
 """
 
 import random
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -310,6 +310,8 @@ class TimeGAN:
         fraud_oversample: Optional[float] = None,
         pretrain_patience: int = 0,
         pretrain_tol: float = 0.01,
+        select_fn: Optional[Callable[["TimeGAN"], float]] = None,
+        select_every: int = 10,
     ) -> Dict[str, List[float]]:
         """
         Three-phase training. Returns a history dict with per-epoch values:
@@ -322,6 +324,11 @@ class TimeGAN:
         pretrain_patience / pretrain_tol: stop phases 1 and 2 early once the loss improved by
             less than ``pretrain_tol`` (relative) over the last ``pretrain_patience`` epochs
             (0 disables; ``pretrain_epochs`` is then the exact length).
+        select_fn / select_every: checkpoint selection. Every ``select_every`` joint epochs (and at
+            the last one) ``select_fn(model)`` returns a score, higher is better (e.g. PR-AUC of a
+            classifier trained on synthetic windows, evaluated on REAL VALIDATION windows). The
+            weights with the best score are restored when training ends. history gets
+            ``select_epoch``, ``select_score`` and ``best_epoch`` (a one-element list).
         """
         data = np.asarray(data, dtype=np.float32)
         if data.ndim != 3 or data.shape[1:] != (self.seq_len, self.feature_dim):
@@ -412,6 +419,9 @@ class TimeGAN:
 
         # ---------------- Phase 3: joint training ----------------
         print(f"\n[Phase 3/3] Joint Adversarial Training ({joint_epochs} Epochs)...")
+        best_score, best_epoch, best_state = -float("inf"), 0, None
+        if select_fn is not None:
+            history["select_epoch"], history["select_score"] = [], []
         for epoch in range(1, joint_epochs + 1):
             acc = {k: 0.0 for k in ("g", "u", "s", "v", "gnorm", "d", "dr", "df", "dupd")}
             n_g_steps = 0
@@ -513,7 +523,31 @@ class TimeGAN:
                     f"G grad norm {history['g_grad_norm'][-1]:.1f}"
                 )
 
+            if select_fn is not None and (epoch % select_every == 0 or epoch == joint_epochs):
+                score = float(select_fn(self))
+                history["select_epoch"].append(float(epoch))
+                history["select_score"].append(score)
+                improved = np.isfinite(score) and score > best_score
+                if improved:
+                    best_score, best_epoch, best_state = score, epoch, self._snapshot()
+                print(f"    [selection] epoch {epoch:03d}: score {score:.4f}"
+                      + ("  (best so far)" if improved else ""))
+
+        if best_state is not None:
+            self._restore(best_state)
+            history["best_epoch"] = [float(best_epoch)]
+            print(f"  Restored the best checkpoint: epoch {best_epoch} (score {best_score:.4f})")
         return history
+
+    _NET_NAMES = ("embedder", "recovery", "generator", "supervisor", "discriminator")
+
+    def _snapshot(self) -> Dict[str, Dict[str, "torch.Tensor"]]:
+        return {n: {k: v.detach().cpu().clone() for k, v in getattr(self, n).state_dict().items()}
+                for n in self._NET_NAMES}
+
+    def _restore(self, snap: Dict[str, Dict[str, "torch.Tensor"]]) -> None:
+        for n, state in snap.items():
+            getattr(self, n).load_state_dict(state)
 
     # ------------------------------------------------------------------ sample
     def sample(
