@@ -91,3 +91,12 @@ Copy a file in `configs/`, set the path, label column, time column, columns to d
   about 65% of fraud rows lie in accounts with too little history and never form a window.
 * Class-conditional generation must be validated (fraud-conditioned samples should be closer to real
   fraud than to real normal data); the per-class fidelity metrics and PCA/t-SNE plots are for this.
+
+## Post-hoc variants (no retraining)
+
+`scripts/run_variants.py` reuses the trained generators of a finished run set (read only), applies
+post-processing variants to the synthetic set (`src/postprocess.py`: exact 0/1 one-hot columns,
+Gaussian noise scaled by the real feature std, cluster-balanced thinning of fraud windows) and
+re-runs TSTR / TSRTR. The variant is chosen on the real validation windows, never on the test split,
+and every variant is reported. Results go to a separate `--out-root`. Colab driver:
+`notebooks/04_posthoc_variants_colab.ipynb`.

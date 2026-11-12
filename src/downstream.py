@@ -254,6 +254,7 @@ class DownstreamBenchmark:
         real_test: Dataset,
         synth_train: Optional[Dataset] = None,
         include_baselines: bool = True,
+        include_trtr: bool = True,
         augment_pos_neg_ratio: float = 0.5,
         smote_ratio: float = 0.5,
     ) -> pd.DataFrame:
@@ -265,7 +266,7 @@ class DownstreamBenchmark:
         feat = lambda d: (extract_features(d[0], self.repr_method), np.asarray(d[1]).astype(int))  # noqa: E731
         tr, va, te = feat(real_train), feat(real_val), feat(real_test)
 
-        scenarios: Dict[str, Tuple[np.ndarray, np.ndarray]] = {"TRTR (real)": tr}
+        scenarios: Dict[str, Tuple[np.ndarray, np.ndarray]] = {"TRTR (real)": tr} if include_trtr else {}
         if synth_train is not None:
             sx, sy = feat(synth_train)
             scenarios["TSTR (synthetic)"] = (sx, sy)
