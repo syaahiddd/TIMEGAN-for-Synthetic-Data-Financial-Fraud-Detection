@@ -1,0 +1,41 @@
+# PaySim mobile-money simulation. ~6.3M rows, ~0.13% fraud (only in TRANSFER / CASH_OUT).
+# NOTE: written from the public dataset description and NOT yet run against the real file.
+# Check the CSV filename and columns, then run the config tests before training.
+name: paysim_by_destination
+path: data/raw/PS_20174392719_1491204439457_log.csv
+label_col: isFraud
+time_col: step          # hourly step (1..743); many rows share a step, ties keep file order
+delta_time: true
+drop_cols:
+  - nameOrig            # identifiers: never feed these to the model
+  - nameDest
+  - isFlaggedFraud      # rule-based flag, label-adjacent
+log1p_cols:
+  - amount
+  - oldbalanceOrg
+  - newbalanceOrig
+  - oldbalanceDest
+  - newbalanceDest
+one_hot:
+  type: [CASH_IN, CASH_OUT, DEBIT, PAYMENT, TRANSFER]
+group_col: nameDest     # windows stay inside one receiving account, in time order
+# max_rows left unset on purpose: account sequences need ALL rows (the first 1M rows hold few long accounts)
+
+seq_len: 8             # 35% of fraud rows sit in accounts with 8+ rows (24+: 8%, 12+: 25%, 5+: 47%)
+stride: 1
+eval_stride: 1
+gap: null
+val_frac: 0.15
+test_frac: 0.2
+label_mode: last        # required with group_col: the label of the scored (last) transaction
+
+notes: >
+  Account-level sequences: the transactions RECEIVED by one nameDest account, in time order.
+  Profile of the full file: seq_len 8 covers 35% of the 8,213 fraud rows (1.7M possible windows);
+  24 would cover only 8%. nameOrig never repeats (max 3 rows), so sender sequences are impossible.
+  delta_time is measured to the same account's previous transaction. A window is the account's
+  last 8 received transactions; its label is the label of the LAST one, and it belongs to the
+  split that holds that last transaction. The earlier 7 are history and may come from before the
+  split start (as in production). Without this, validation and test had almost no windows
+  (accounts rarely collect 8 rows inside a short time slice). Merchant accounts (M...) only receive PAYMENT rows, which are never fraud.
+  Needs the whole file in memory (about 6 GB with pandas); the smoke run keeps all rows too.

@@ -325,6 +325,32 @@ def compute_dcr_metrics(
     }
 
 
+def membership_inference_auc(
+    members: np.ndarray, non_members: np.ndarray, synth: np.ndarray, n: int = 2000, seed: int = 0
+) -> Dict[str, float]:
+    """
+    Distance-based membership-inference attack. The attacker sees only the synthetic set and
+    guesses that a real window was in the training data when it lies close to a synthetic window.
+    ``auc`` is the ROC-AUC of that guess between training windows (members) and unseen real windows
+    (non-members) of equal number: 0.5 means the attacker learns nothing, values well above 0.5
+    mean the synthetic data leaks who was in the training set.
+    Caveat: members and non-members come from different periods, so a little distribution shift
+    can lift the AUC above 0.5 without any leakage; read it next to the DCR baseline.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    rng = np.random.default_rng(seed)
+    m = min(n, len(members), len(non_members))
+    if m < 20:
+        return {"auc": float("nan"), "n_each": int(m)}
+    mem = _flat(_subsample(np.asarray(members), m, rng))
+    non = _flat(_subsample(np.asarray(non_members), m, rng))
+    ref = _flat(np.asarray(synth))
+    d = _nn_distance(ref, np.concatenate([mem, non]))
+    labels = np.r_[np.ones(m), np.zeros(m)]
+    return {"auc": float(roc_auc_score(labels, -d)), "n_each": int(m)}
+
+
 def class_separability(
     x: np.ndarray, y: np.ndarray, max_samples: int = 20000, folds: int = 3, seed: int = 0
 ) -> float:

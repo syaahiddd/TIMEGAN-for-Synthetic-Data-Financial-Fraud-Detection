@@ -23,6 +23,8 @@ class DatasetConfig:
     path: str                       # CSV path, relative to the project root
     label_col: str                  # binary fraud label (0/1)
     time_col: Optional[str] = None  # sort key; None keeps file order
+    group_col: Optional[str] = None  # build windows inside each group (e.g. an account ID), in time order;
+                                     # also list it in drop_cols if it is not numeric
 
     # --- feature engineering ----------------------------------------------
     delta_time: bool = False        # add log1p(diff(time_col)) as a feature
@@ -70,6 +72,8 @@ class DatasetConfig:
             raise ValueError("config: test_frac must be in (0, 1)")
         if self.val_frac + self.test_frac >= 1.0:
             raise ValueError("config: val_frac + test_frac must be < 1")
+        if self.group_col and self.label_mode != "last":
+            raise ValueError("config: group_col needs label_mode: last (history rows may come from before the split)")
         if self.delta_time and not self.time_col:
             raise ValueError("config: delta_time requires time_col")
         if self.max_rows is not None and self.max_rows < self.seq_len:
